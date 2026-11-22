@@ -1,5 +1,274 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Miljo
+# miljo
 
-Created in [T3 Code](https://t3.codes).
+Share your dev environment through git, encrypted with the KMS your team already uses.
+
+```sh
+npm i -D miljo        # or bun add -d / pnpm add -D
+```
+
+```json
+{
+  "scripts": {
+    "dev": "mlj next dev"
+  }
+}
+```
+
+Clone the repo, log in to your cloud as usual (`aws sso login`, `gcloud auth login`, `az login`) and `npm run dev`. There's no shared passphrase, no `.env` to send over Slack, and no plaintext written to disk. Who can decrypt is decided by cloud IAM.
+
+## How it works
+
+Each environment is an ordinary `.env.<name>` file, committed to git:
+
+```sh
+#miljo encrypted env · names are readable, values need KMS access · edit with `mlj set` or `mlj encrypt`
+#miljo {"v":1,"project":"acme-web","environment":"staging","kms":{"provider":"aws","key":"arn:aws:kms:…"},"wrappedKey":"AQICAHh…"}
+# Database
+DATABASE_URL=encrypted:5HKVBNnqzoRNL2TmMdhVc/jw7fr8Nkl5…
+STRIPE_SECRET_KEY=encrypted:50qSeMCdQaf1XdtflY7S59I4KnNbXq…
+PORT=3000
+```
+
+The files use envelope encryption, as in Pulumi and dotenvx:
+
+- Each environment file has its own random 32-byte **data key**. Every `encrypted:` value is AES-256-GCM ciphertext under it.
+- Your **KMS wraps only the data key**, which is stored in the `#miljo` header. A launch costs one KMS call however many variables the file has.
+- Variable names, comments and order stay readable, so diffs, reviews and merges work like a normal `.env` file. Lines without `encrypted:` are plaintext and are injected as-is, which suits non-secrets such as `PORT`.
+
+Each value is bound to its project, environment and name as authenticated data. A ciphertext copied to another variable or environment won't decrypt. If any value fails to decrypt, miljo exits without starting your command.
+
+## Quick start
+
+```sh
+npx mlj init
+```
+
+The setup wizard looks at your project before it asks anything:
+
+- **Framework:** Next.js, Vite, SvelteKit, Astro, Nuxt, React Router/Remix, Expo, NestJS
+- **Package manager:** from your lockfile
+- **Env files:** your existing `.env*` files
+- **Cloud CLIs:** whether `aws`, `gcloud`, `az` or `op` is installed
+
+It then asks where the key lives (AWS KMS, Google Cloud KMS, Azure Key Vault, 1Password, or a custom command) and which file to import. If that provider's CLI is installed and logged in, it can **create the key for you**, or let you pick one you already have (see [Creating keys](#creating-keys)). It also asks whether to keep a personal `.env.local`, and which of its values are personal rather than shared. It shows the plan before writing anything:
+
+```
+Plan
+  new key       AWS KMS key alias/miljo/acme-web in eu-west-1 (about $1/month)
+  miljo.json    project acme-web, using the new key
+  .env.dev      encrypt 2 from .env.local: DATABASE_URL, STRIPE_SECRET_KEY
+  .env.local    keep only your MY_DEBUG; the rest now live in .env.dev
+  .gitignore    add !.env.dev
+  package.json  "dev": mlj next dev --turbo
+
+  The key is created with your own CLI login:
+  $ aws kms create-key --region eu-west-1 --description 'miljo: shared env for acme-web' --query KeyMetadata.Arn --output text
+  $ aws kms create-alias --region eu-west-1 --alias-name alias/miljo/acme-web --target-key-id '<new key ARN>'
+```
+
+Nothing is created or written until you approve the plan. A key is created first; if that fails, nothing else happens. It encrypts `.env.dev` and checks that the key can decrypt it again before it removes anything from `.env.local`. If your key access isn't set up yet, it saves `miljo.json` and leaves everything else as it was.
+
+To script setup (CI, templates), pass flags instead:
+
+```sh
+mlj init --provider aws --key arn:aws:kms:eu-west-1:123456789012:key/dev-key --local .env.local
+mlj import .env.local          # encrypt what you have today into .env.dev
+mlj set STRIPE_SECRET_KEY      # prompts without echo; or: pbpaste | mlj set STRIPE_SECRET_KEY
+```
+
+After that, teammates run `git pull && npm install && npm run dev`.
+
+If your `.gitignore` ignores `.env*` (Next.js does by default), add `!.env.dev` so the encrypted file is committed. The wizard does this for you, and `mlj` warns you when it isn't done.
+
+## Personal overrides (`.env.local`)
+
+The shared file holds what the team agrees on. Your machine sometimes needs something else: your own database, a debug flag. Opt in per environment:
+
+```json
+{
+  "project": "acme-web",
+  "kms": { "provider": "aws", "key": "arn:aws:kms:…:key/dev-key" },
+  "environments": {
+    "dev": { "localOverrides": ".env.local" }
+  }
+}
+```
+
+Precedence, highest first:
+
+1. Variables exported in your shell or CI. Use `--override` to put the files first.
+2. `.env.local`, your plaintext file. It must be git-ignored, and miljo warns when it isn't.
+3. `.env.dev`, the shared encrypted file.
+
+`mlj` lists the names it took from the overrides file on every run, so an override never goes unnoticed:
+
+```
+[miljo] dev (.env.dev): injected 14 variables · .env.local: DATABASE_URL, MY_DEBUG
+```
+
+Teammates without the file get the shared values. Overrides apply only to the environment they're configured on, so `mlj -e staging …` never picks up your local `DATABASE_URL`.
+
+**This has to be explicit.** Without `localOverrides`, miljo ignores `.env.local`. Your framework may still load the file itself, but only for variables that miljo didn't set. Next.js and Vite never replace a variable that's already set, so they can't override shared values.
+
+**On Bun's runtime** (`bun mlj.js`, `bunx --bun mlj`, `bun --bun run dev`), Bun loads `.env`, `.env.local` and similar files into the process before miljo starts. miljo removes those values (matching both name and value) so the rules above still hold. Node, Bun running as `node`, and the compiled binaries don't load these files at all.
+
+## Environments
+
+Every environment is a declared name in `miljo.json` with a file (`.env.<name>` by default) and, optionally, its own key:
+
+```sh
+mlj envs add staging --new-key # create a dedicated key next to the default one
+mlj envs add qa --provider aws --key arn:aws:kms:eu-west-1:123456789012:key/qa-key   # or use one you have
+mlj encrypt -e staging         # encrypt an existing plaintext .env.staging in place
+mlj -e staging next dev        # or: mlj -f .env.staging next dev, or MILJO_ENV=staging
+```
+
+```json
+{
+  "project": "acme-web",
+  "kms": { "provider": "aws", "key": "arn:aws:kms:eu-west-1:123456789012:key/dev-key" },
+  "environments": {
+    "staging": { "kms": { "provider": "aws", "key": "arn:aws:kms:eu-west-1:123456789012:key/staging-key" } },
+    "preview": { "file": "env/preview.env" }
+  }
+}
+```
+
+- **The environment is chosen by** `-f <file>`, then `-e <name>`, then `$MILJO_ENV`, then `"defaultEnvironment"` (default `dev`).
+- **Access control comes from the keys.** An environment without its own `kms` uses the top-level key, so anyone who can decrypt dev can decrypt it. Give an environment its own key, and grant decrypt on it only to the people (and CI roles) who should have it. Everyone else can still run dev, see which variables staging has, and even `rm` one, but can't read the values.
+- **Environments must be declared.** `mlj -e prod …` fails until `prod` exists in `miljo.json`. A typo or a new environment never silently ends up encrypted under a key the whole team can use.
+- **`mlj envs --check`** shows each environment's file, key, value count, and whether *you* can decrypt it:
+
+```
+   ENV      FILE             KEY                                              VALUES       ACCESS
+*  dev      .env.dev         aws arn:aws:kms:…:key/dev (same key as preview)  12           yes
+   staging  .env.staging     aws arn:aws:kms:…:key/staging                    11           no: aws kms Decrypt: 400 AccessDeniedException: …
+   preview  env/preview.env  aws arn:aws:kms:…:key/dev (same key as dev)      not created  n/a (not created)
+```
+
+Framework note: Next.js auto-loads `.env.development`, `.env.production` and `.env.local`, and Vite auto-loads `.env.[mode]`. Variables that miljo has already put in the environment take precedence over those files, so running through `mlj` works either way. Without `mlj`, though, an encrypted file with one of those names would hand the app `encrypted:…` strings. The default names (`.env.dev`, `.env.staging`) avoid this for Next.js.
+
+### Creating keys
+
+miljo creates keys with the provider's own CLI, so it uses your existing login, profile and permissions, and prints every command it runs:
+
+| Provider | What gets created | Cost |
+|---|---|---|
+| AWS | `aws kms create-key` (symmetric) plus the alias `alias/miljo/<project>[/<env>]`, in the region you choose | about $1/month per key |
+| Google Cloud | `gcloud kms keys create <project>[-<env>] --purpose encryption` in key ring `miljo` (created if missing) | about $0.06/month |
+| Azure | `az keyvault key create --kty RSA --size 3072` in a Key Vault you pick (the vault must exist) | per operation, cents |
+| 1Password | `op item create --category password --generate-password` in a vault you pick | none |
+
+In `mlj init` you pick the region, project or vault. `mlj envs add <name> --new-key` puts the new key next to the top-level one: the same AWS region and profile, Google Cloud key ring, Key Vault, or 1Password vault. Afterwards miljo prints the command or step that grants teammates access, for example `gcloud kms keys add-iam-policy-binding … --role roles/cloudkms.cryptoKeyEncrypterDecrypter`. It never changes access itself. Who can decrypt is your decision.
+
+## Commands
+
+| Command | |
+|---|---|
+| `mlj <command> [args…]` | Run a command with the environment's values. Same as `mlj run -- <command>`. |
+| `mlj init` | Guided setup in a terminal. Or script it with `--provider`, `--key`, `--project`, `--local`. |
+| `mlj envs [--check]` | List environments, their keys, and with `--check`, whether you can decrypt each one. |
+| `mlj envs add <name>` | Declare an environment. `--new-key` creates a key just for it, `--provider/--key` use an existing one; `-f` sets its file. |
+| `mlj set NAME…` / `mlj set NAME=value` | Set encrypted values. Prompts with hidden input, or reads stdin when piped. Add `--plain` for non-secrets. |
+| `mlj get NAME` | Print one value. |
+| `mlj ls` | List names, marking plaintext ones. Needs no KMS access. |
+| `mlj rm NAME…` | Remove values. Needs no KMS access. |
+| `mlj encrypt [NAME…]` | Encrypt the plaintext values in the env file in place, either all of them or just the named ones. |
+| `mlj import <file>` | Encrypt every value from another dotenv file (e.g. `.env.local`) into this environment. |
+| `mlj export [--format dotenv\|json\|shell]` | Print everything decrypted, e.g. `eval "$(mlj export --format shell)"`. |
+| `mlj shell` | Open `$SHELL` with the env loaded. |
+| `mlj rotate` | Generate a new data key and re-wrap it with the environment's configured KMS. |
+
+Options go **before** the command you run: `mlj -e staging --override vite`.
+
+- `-e, --env <name>` / `-f, --file <path>`: which environment to use.
+- `-c, --config <path>`: config file. Defaults to the nearest `miljo.json` walking up from the cwd.
+- `--override`: decrypted values replace variables already set. By default, anything already exported in your shell or CI wins, as with dotenv.
+- `-q, --quiet`: no status line.
+
+`mlj` spawns the command directly with no shell. It inherits stdio, forwards signals, and exits with the child's exit code, so Ctrl+C and CI behave as if miljo weren't there. `node_modules/.bin` is added to `PATH`, so `npx mlj next dev` works outside package scripts.
+
+If your command has the same name as a miljo subcommand (`ls`, `set`, …), use `mlj -- ls`.
+
+## Providers
+
+The built-in providers call each KMS's REST API directly and borrow the login you already have. miljo needs no cloud SDKs; you only need the cloud's own CLI installed.
+
+**AWS KMS** (`Encrypt` / `Decrypt`, symmetric key)
+
+```json
+{ "provider": "aws", "key": "arn:aws:kms:eu-west-1:123456789012:key/…", "profile": "dev" }
+```
+
+- Credentials come from `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`, for example in CI with OIDC. Otherwise miljo runs `aws configure export-credentials --format process`, which covers SSO, profiles and assume-role (AWS CLI v2).
+- The region comes from the key ARN. Use an ARN, or set `region`.
+- Optional fields: `profile`, `region`, `credentialsCommand` (anything that prints `credential_process` JSON, e.g. `aws-vault export --format=json dev`), and `endpoint`. `AWS_ENDPOINT_URL_KMS` is also honored.
+- The encryption context is `{ "miljo-project": …, "miljo-environment": … }`, so you can scope IAM policies with `kms:EncryptionContext:miljo-environment`.
+
+**Google Cloud KMS** (`encrypt` / `decrypt`, symmetric key)
+
+```json
+{ "provider": "gcp", "key": "projects/acme/locations/europe-west1/keyRings/dev/cryptoKeys/miljo" }
+```
+
+- The token comes from `GOOGLE_OAUTH_ACCESS_TOKEN` if set. Otherwise miljo runs `gcloud auth print-access-token`. Override it with `tokenCommand`, e.g. `gcloud auth application-default print-access-token`.
+- Roles: `roles/cloudkms.cryptoKeyDecrypter` to run; add `…Encrypter` to edit values.
+
+**Azure Key Vault** (`wrapKey` / `unwrapKey`, RSA key, `RSA-OAEP-256`)
+
+```json
+{ "provider": "azure", "key": "https://acme-dev.vault.azure.net/keys/miljo" }
+```
+
+- The token comes from `az account get-access-token --resource https://vault.azure.net`. Override it with `tokenCommand`.
+- miljo stores the versioned key id, so the file keeps working after you rotate the key in Key Vault.
+- Permissions: `unwrapKey` to run; add `wrapKey` and `get` to edit values (the "Key Vault Crypto User" role covers all three).
+
+### Bring your own: `command`
+
+You can plug in anything that can produce a secret, or wrap and unwrap one.
+
+**`keyCommand`**: a command that prints a team secret. miljo derives a key from it with HKDF-SHA256 and wraps the data key locally.
+
+```json
+{ "provider": "command", "keyCommand": "op read op://Engineering/miljo-dev/password" }
+```
+
+Other examples: `vault kv get -field=key secret/miljo`, `doppler secrets get MILJO_KEY --plain`, `security find-generic-password -s miljo -w`, or `printenv MILJO_KEY` in CI.
+
+**`wrapCommand` + `unwrapCommand`**: delegate the wrapping completely, KMS-style.
+
+- `wrapCommand` gets the base64 data key on stdin and prints the wrapped form (any single-line string).
+- `unwrapCommand` gets that string on stdin and prints the base64 data key.
+
+```json
+{
+  "provider": "command",
+  "wrapCommand": "base64 -d | age -r age1… | base64 -w0",
+  "unwrapCommand": "base64 -d | age -d -i ~/.config/age/key.txt | base64 -w0"
+}
+```
+
+Commands run through your shell, from the directory you run `mlj` in, with `MILJO_PROJECT` and `MILJO_ENVIRONMENT` set. Their stderr and the terminal stay attached, so login prompts and biometrics work.
+
+## Permissions and revocation
+
+- **Running the app** needs only *decrypt/unwrap* on the environment's key. **Editing values** (`set`, `encrypt`, `import`, `rotate`) also needs *encrypt/wrap*. `ls`, `rm` and `set --plain` need neither.
+- **Removing someone's IAM access** stops them decrypting from then on. It can't take back credentials they've already seen. When that matters, rotate the underlying credential (the database password and so on), then `mlj set` it.
+- **`mlj rotate -e <env>`** issues a new data key, for example after offboarding someone or moving an environment to its own key. If you change an environment's `kms` in `miljo.json`, miljo keeps unlocking the file with the key the file records, with a warning, until you run `mlj rotate`.
+- **Merge conflicts:** two branches that add different variables merge cleanly. If both branches ran `mlj rotate`, their values were encrypted with different data keys. Resolve that by re-setting the conflicting values on top of one side.
+
+## Distribution
+
+- **npm (default):** the package ships `dist/mlj.js`, a single ~28 KB bundle with no dependencies. It runs on Node ≥ 18 or Bun, so as a dev dependency it costs almost nothing.
+- **Standalone binaries:** `bun run compile` builds self-contained executables for linux, macOS and Windows (x64/arm64) in `dist/bin/`. They're about 80 MB each because they embed the Bun runtime. Use them for GitHub releases or non-JS projects. They're built with `.env` autoloading disabled, so only miljo decides what reaches your command.
+
+```sh
+bun install
+bun test           # unit tests + CLI tests against fake AWS/GCP/Azure endpoints
+bun run typecheck
+bun run build      # dist/mlj.js
+bun run compile    # dist/bin/mlj-<platform>
+```

@@ -1,0 +1,30 @@
+{
+  "name": "miljo",
+  "version": "0.1.0",
+  "description": "Share your dev environment through git, encrypted with the KMS you already have. `mlj next dev`.",
+  "type": "module",
+  "bin": {
+    "mlj": "dist/mlj.js",
+    "miljo": "dist/mlj.js"
+  },
+  "files": [
+    "dist/mlj.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": ["env", "dotenv", "secrets", "kms", "envelope-encryption", "aws", "gcp", "azure"],
+  "scripts": {
+    "dev": "bun src/bin.ts",
+    "build": "bun run scripts/build.ts",
+    "compile": "bun run scripts/compile.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "bun run typecheck && bun test && bun run build"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}
