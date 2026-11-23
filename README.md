@@ -1,12 +1,52 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.png">
+    <img src="assets/logo-light.png" alt="miljo" width="320">
+  </picture>
+</p>
 
-# miljo
+<p align="center">
+  <b>Commit your <code>.env</code>. Encrypted with the KMS your team already uses.</b>
+</p>
 
-Share your dev environment through git, encrypted with the KMS your team already uses.
+<p align="center">
+  <code>npm i -D miljo</code> · <code>mlj next dev</code>
+</p>
+
+---
+
+Every team has the same ritual. Someone joins, clones the repo, runs `npm run dev`, and it crashes because there's no `.env`. Then they ask in Slack and someone pastes a block of secrets into a DM. Three weeks later a new variable lands on `main`, half the team's apps break, and the ritual starts again.
+
+The `.env` file is the one part of a project that doesn't live with the code. It isn't versioned, reviewed or diffed, and it's shared in the least safe way available.
+
+miljo puts it back in the repo. Variable names stay readable and every value is encrypted. Decryption goes through the cloud KMS you already pay for (AWS, Google Cloud, Azure) or 1Password, so **access to secrets is just IAM**. Give someone decrypt on the key and `git pull` gives them a working environment. Take it away and they can't decrypt anything after that.
+
+```sh
+git clone git@github.com:acme/web.git && cd web
+aws sso login        # or gcloud auth login, az login, op signin
+npm install && npm run dev
+```
+
+That's the whole onboarding. There's no passphrase, nothing to paste, and no plaintext written to disk.
+
+### Where the idea comes from
+
+miljo borrows from tools that got this right:
+
+- **[dotenvx](https://dotenvx.com)** showed that an encrypted `.env` can be committed and still look like a `.env`, with readable names, encrypted values and normal diffs. miljo keeps that format. The difference is that there's no private key to hand out: the key that unlocks the file sits in your KMS.
+- **[Pulumi secrets](https://www.pulumi.com/docs/iac/concepts/secrets/)** use envelope encryption: a per-stack data key wrapped by AWS KMS, GCP KMS, Azure Key Vault or a passphrase. miljo does the same per environment, so a launch costs one KMS call and permissions are managed where you already manage them.
+- **Theo's talk on pushing your env to git** made the case that secrets belong in the repo next to the code, as long as they're encrypted and access is handled somewhere sensible. miljo is our attempt at doing that with as little ceremony as possible.
+
+*Miljø* is Danish and Norwegian for "environment".
+
+## Install
 
 ```sh
 npm i -D miljo        # or bun add -d / pnpm add -D
 ```
+
+Wrap the commands that need your env:
 
 ```json
 {
@@ -16,7 +56,7 @@ npm i -D miljo        # or bun add -d / pnpm add -D
 }
 ```
 
-Clone the repo, log in to your cloud as usual (`aws sso login`, `gcloud auth login`, `az login`) and `npm run dev`. There's no shared passphrase, no `.env` to send over Slack, and no plaintext written to disk. Who can decrypt is decided by cloud IAM.
+Then run [`mlj init`](#quick-start) once to pick a key and encrypt what you have. After that, clone the repo, log in to your cloud as usual (`aws sso login`, `gcloud auth login`, `az login`) and `npm run dev`. Who can decrypt is decided by cloud IAM.
 
 ## How it works
 
