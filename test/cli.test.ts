@@ -1,9 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { deriveKey, newDataKey, seal } from "../src/crypto";
 import { EnvFile } from "../src/envfile";
 import { signV4 } from "../src/providers/sigv4";
+import { wrapAad } from "../src/providers/types";
 import { fakeClis } from "./fakes";
 
 const BIN = resolve(import.meta.dir, "../src/bin.ts");
@@ -425,6 +428,113 @@ describe("environments", () => {
     const res = await mlj(dir, ["set", "API_KEY=x"], { env: everyone });
     expect(res.stderr).toContain("ignored by git");
     expect(res.stderr).toContain("!.env.dev");
+  });
+});
+
+describe("tampered, merged and older env files", () => {
+  const awsEnv = { AWS_ACCESS_KEY_ID: AWS_CREDS.accessKeyId, AWS_SECRET_ACCESS_KEY: AWS_CREDS.secretAccessKey, AWS_SESSION_TOKEN: AWS_CREDS.sessionToken };
+  const awsProject = (key = "arn:aws:kms:eu-west-1:111122223333:key/abc") =>
+    project({ project: "demo", kms: { provider: "aws", key, endpoint: `${server.url}aws/` } });
+  const editHeader = (dir: string, edit: (meta: any) => void) => {
+    const text = readFileSync(envFile(dir), "utf8");
+    const line = text.split("\n").find((l) => l.startsWith("#miljo {"))!;
+    const meta = JSON.parse(line.slice("#miljo ".length));
+    edit(meta);
+    writeFileSync(envFile(dir), text.replace(line, `#miljo ${JSON.stringify(meta)}`));
+  };
+
+  test("commands and endpoints in the header are refused, never run", async () => {
+    const dir = awsProject();
+    await mlj(dir, ["set", "API_KEY=secret"], { env: awsEnv });
+    const marker = join(dir, "PWNED");
+    editHeader(dir, (meta) => (meta.kms.credentialsCommand = `touch '${marker}'; echo '{}'`));
+
+    for (const args of [["printenv", "API_KEY"], ["envs", "--check"], ["get", "API_KEY"], ["set", "B=1"]]) {
+      const res = await mlj(dir, args, { env: awsEnv });
+      expect(res.stderr + res.stdout).toContain('unexpected field "kms.credentialsCommand"');
+      expect(res.stdout).not.toContain("secret");
+    }
+    expect(existsSync(marker)).toBe(false);
+
+    editHeader(dir, (meta) => {
+      delete meta.kms.credentialsCommand;
+      meta.kms.endpoint = "https://evil.example/";
+    });
+    expect((await mlj(dir, ["printenv", "API_KEY"], { env: awsEnv })).stderr).toContain('unexpected field "kms.endpoint"');
+  });
+
+  test("a file sealed with a previous key is unlocked with miljo.json's credentials and endpoint", async () => {
+    const dir = awsProject();
+    await mlj(dir, ["set", "API_KEY=before-switch"], { env: awsEnv });
+    // miljo.json moves to a new key; the file still names the old one. Only the endpoint in miljo.json reaches the fake KMS.
+    writeFileSync(join(dir, "miljo.json"), JSON.stringify({ project: "demo", kms: { provider: "aws", key: "arn:aws:kms:eu-west-1:111122223333:key/new", endpoint: `${server.url}aws/` } }));
+    const res = await mlj(dir, ["printenv", "API_KEY"], { env: awsEnv });
+    expect(res.stdout).toBe("before-switch\n");
+    expect(res.stderr).toContain("is encrypted with aws arn:aws:kms:eu-west-1:111122223333:key/abc but miljo.json says aws arn:aws:kms:eu-west-1:111122223333:key/new");
+  });
+
+  test("writing to a file whose header is missing is refused instead of starting a new key", async () => {
+    const env = { TEAM_SECRET: "a-long-enough-team-secret" };
+    const dir = project({ project: "demo", kms: { provider: "command", keyCommand: "printenv TEAM_SECRET" } });
+    await mlj(dir, ["set", "A=1"], { env });
+    const headerless = readFileSync(envFile(dir), "utf8").split("\n").filter((l) => !l.startsWith("#miljo")).join("\n");
+    writeFileSync(envFile(dir), headerless);
+    for (const args of [["set", "B=2"], ["encrypt"], ["rotate"]]) {
+      const res = await mlj(dir, args, { env });
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain("has encrypted values but no #miljo header");
+    }
+    expect(readFileSync(envFile(dir), "utf8")).toBe(headerless);
+  });
+
+  test("values left under an old data key by a merge are named", async () => {
+    const env = { TEAM_SECRET: "a-long-enough-team-secret" };
+    const dir = project({ project: "demo", kms: { provider: "command", keyCommand: "printenv TEAM_SECRET" } });
+    await mlj(dir, ["set", "A=1", "PORT=3000"], { env });
+    await mlj(dir, ["set", "--plain", "PORT=3000"]);
+    const base = readFileSync(envFile(dir), "utf8");
+
+    // Branch 1 adds B after the plaintext PORT line; branch 2 rotates. Git merges these without a conflict.
+    await mlj(dir, ["set", "B=2"], { env });
+    const bLine = readFileSync(envFile(dir), "utf8").split("\n").find((l) => l.startsWith("B="))!;
+    writeFileSync(envFile(dir), base);
+    await mlj(dir, ["rotate"], { env });
+    writeFileSync(envFile(dir), `${readFileSync(envFile(dir), "utf8")}${bLine}\n`);
+
+    const res = await mlj(dir, ["sh", "-c", "echo LAUNCHED"], { env });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toMatch(/B in \.env\.dev was encrypted with data key [0-9a-f]{8}, but the file's header now holds data key [0-9a-f]{8}/);
+    expect(res.stderr).toContain("mlj rotate");
+
+    await mlj(dir, ["set", "B=2"], { env });
+    expect((await mlj(dir, ["sh", "-c", 'printf "%s|%s|%s" "$A" "$B" "$PORT"'], { env })).stdout).toBe("1|2|3000");
+  });
+
+  test("files from before key ids and scrypt still work, and rotate upgrades them", async () => {
+    const secret = "short-secret";
+    const env = { TEAM_SECRET: secret };
+    const dir = project({ project: "demo", kms: { provider: "command", keyCommand: "printenv TEAM_SECRET" } });
+    const ctx = { project: "demo", environment: "dev" };
+    const dataKey = newDataKey();
+    const salt = randomBytes(16);
+    const kek = deriveKey(secret, salt, "miljo/v1/kek/demo/dev");
+    const wrappedKey = `k1.${Buffer.concat([salt, seal(kek, dataKey, wrapAad(ctx))]).toString("base64")}`;
+    const value = seal(dataKey, "legacy", JSON.stringify(["miljo/v1/value", "demo", "dev", "API_KEY"])).toString("base64");
+    writeFileSync(
+      envFile(dir),
+      `#miljo ${JSON.stringify({ v: 1, project: "demo", environment: "dev", kms: { provider: "command" }, wrappedKey })}\nAPI_KEY=encrypted:${value}\n`,
+    );
+
+    expect((await mlj(dir, ["printenv", "API_KEY"], { env })).stdout).toBe("legacy\n");
+    await mlj(dir, ["set", "B=new"], { env });
+    expect(readEnv(dir).meta.keyId).toMatch(/^[0-9a-f]{8}$/);
+    expect(readEnv(dir).vars.B).toStartWith(`encrypted:${readEnv(dir).meta.keyId}:`);
+
+    const rotated = await mlj(dir, ["rotate"], { env });
+    expect(rotated.stderr).toContain("brute-forced offline");
+    expect(readEnv(dir).meta.wrappedKey).toStartWith("k2.");
+    expect((await mlj(dir, ["sh", "-c", 'printf "%s|%s" "$API_KEY" "$B"'], { env })).stdout).toBe("legacy|new");
   });
 });
 

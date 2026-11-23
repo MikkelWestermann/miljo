@@ -1,13 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { display, type Context, type KmsConfig } from "./config";
-import { KEY_BYTES, newDataKey, open, seal } from "./crypto";
+import { KEY_BYTES, keyId, newDataKey, open, seal } from "./crypto";
 import { parseDotenv } from "./dotenv";
-import { ENCRYPTED, EnvFile, isEncrypted, type Meta } from "./envfile";
+import { ENCRYPTED, EnvFile, isEncrypted, splitEncrypted, type Meta } from "./envfile";
 import { gitIgnored } from "./git";
 import { MiljoError } from "./errors";
 import { warn } from "./ui";
-import { createProvider, describeKms, kmsIdentity, sameIdentity } from "./providers";
+import { configFromIdentity, createProvider, describeKms, kmsIdentity, sameIdentity } from "./providers";
 
 /*
  * Envelope encryption over an environment's .env file: every encrypted value
@@ -65,6 +65,7 @@ async function newMeta(ctx: Context): Promise<{ meta: Meta; key: Buffer }> {
     kms: kmsIdentity(ctx.kms),
     wrappedKey: wrapped.wrapped,
     ...(wrapped.keyVersion ? { keyVersion: wrapped.keyVersion } : {}),
+    keyId: keyId(key),
   };
   return { meta, key };
 }
@@ -82,7 +83,8 @@ export async function unlock(ctx: Context, meta: Meta, opts: { rotating?: boolea
         "temporarily restore the previous kms config and run `mlj export`, then re-import the values with the new one",
       );
     }
-    kms = meta.kms as KmsConfig;
+    // Only the key's identity comes from the file; how to authenticate comes from miljo.json.
+    kms = configFromIdentity(meta.kms, ctx.kms);
     untrusted = true;
     if (!opts.rotating) {
       warn(
@@ -96,24 +98,40 @@ export async function unlock(ctx: Context, meta: Meta, opts: { rotating?: boolea
     ctx,
   );
   if (key.length !== KEY_BYTES) throw new MiljoError(`unwrapped data key has the wrong length (${key.length} bytes)`);
+  if (meta.keyId && keyId(key) !== meta.keyId) {
+    throw new MiljoError(`${display(ctx.file)}: the #miljo header is inconsistent (its keyId does not match its data key)`, "restore the header line from git history");
+  }
   return key;
+}
+
+/** Encrypted values without a header can't be decrypted, and must not be mixed with values under a new key. */
+function requireHeader(ctx: Context, file: EnvFile): void {
+  if (!file.meta && [...file.vars().values()].some(isEncrypted)) {
+    throw new MiljoError(`${display(ctx.file)} has encrypted values but no #miljo header`, "restore the header line from git history");
+  }
 }
 
 /** Data key for writing: unwrap the existing one, or create the header for a new/plaintext file. */
 export async function dataKey(ctx: Context, file: EnvFile): Promise<{ key: Buffer; created: boolean }> {
-  if (file.meta) return { key: await unlock(ctx, file.meta), created: false };
+  requireHeader(ctx, file);
+  if (file.meta) {
+    const key = await unlock(ctx, file.meta);
+    // Files from before key ids get one, so values written from now on can be checked.
+    file.meta.keyId ??= keyId(key);
+    return { key, created: false };
+  }
   const { meta, key } = await newMeta(ctx);
   file.meta = meta;
   return { key, created: true };
 }
 
 export function encryptValue(ctx: Context, key: Buffer, name: string, value: string): string {
-  return ENCRYPTED + seal(key, value, valueAad(ctx, name)).toString("base64");
+  return `${ENCRYPTED}${keyId(key)}:${seal(key, value, valueAad(ctx, name)).toString("base64")}`;
 }
 
 function decryptValue(ctx: Context, key: Buffer, name: string, value: string): string {
   try {
-    return open(key, Buffer.from(value.slice(ENCRYPTED.length), "base64"), valueAad(ctx, name)).toString("utf8");
+    return open(key, Buffer.from(splitEncrypted(value).blob, "base64"), valueAad(ctx, name)).toString("utf8");
   } catch {
     throw new MiljoError(
       `could not decrypt ${name} in ${display(ctx.file)}`,
@@ -122,13 +140,35 @@ function decryptValue(ctx: Context, key: Buffer, name: string, value: string): s
   }
 }
 
+/**
+ * Values sealed under a different data key than the header's. Git merges a
+ * branch that ran `mlj rotate` with one that set values without a conflict
+ * when the lines don't touch, so name them instead of failing on the first.
+ */
+function checkKeyIds(ctx: Context, file: EnvFile): void {
+  const expected = file.meta?.keyId;
+  if (!expected) return;
+  const stale = new Map<string, string[]>();
+  for (const [name, value] of file.vars()) {
+    const id = isEncrypted(value) ? splitEncrypted(value).keyId : undefined;
+    if (id && id !== expected) stale.set(id, [...(stale.get(id) ?? []), name]);
+  }
+  if (!stale.size) return;
+  const names = [...stale.values()].flat();
+  throw new MiljoError(
+    `${names.join(", ")} in ${display(ctx.file)} ${names.length === 1 ? "was" : "were"} encrypted with data key ${[...stale.keys()].join(", ")}, ` +
+      `but the file's header now holds data key ${expected}`,
+    "this happens when git merges a branch that ran `mlj rotate` with a branch that set values. " +
+      `Set ${names.length === 1 ? "it" : "them"} again with \`mlj set NAME -e ${ctx.environment}\` (the old values are on the other branch)`,
+  );
+}
+
 /** All values in the file, decrypted. Only calls the KMS if something is encrypted. */
 export async function decryptFile(ctx: Context, file: EnvFile, opts: { rotating?: boolean } = {}): Promise<Record<string, string>> {
   const vars = file.vars();
   const encrypted = [...vars.values()].some(isEncrypted);
-  if (encrypted && !file.meta) {
-    throw new MiljoError(`${display(ctx.file)} has encrypted values but no #miljo header`, "restore the header line from git history");
-  }
+  requireHeader(ctx, file);
+  checkKeyIds(ctx, file);
   const key = encrypted ? await unlock(ctx, file.meta!, opts) : undefined;
   const out: Record<string, string> = {};
   for (const [name, value] of vars) out[name] = isEncrypted(value) ? decryptValue(ctx, key!, name, value) : value;

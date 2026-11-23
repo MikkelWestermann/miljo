@@ -160,18 +160,32 @@ function onPath(command: string): boolean {
 export interface ScriptCandidate {
   name: string;
   command: string;
+  /** The script run through mlj. */
+  withMiljo: string;
   /** Can't be prefixed safely (pipes, &&, ...): mlj runs one command, not a shell line. */
   compound: boolean;
 }
 
+/** `PORT=3001 next dev`: leading assignments are shell syntax, not a program, so mlj goes after them. */
+const ASSIGNMENTS = /^((?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)*)(.*)$/s;
+
 /** package.json scripts that start an app or tool that may need the env. */
 export function scriptCandidates(scripts: Record<string, string>): ScriptCandidate[] {
   return Object.entries(scripts)
-    .filter(([name, command]) => {
-      const first = command.trim().split(/\s+/)[0] ?? "";
+    .map(([name, command]) => {
+      const [, assignments = "", program = ""] = ASSIGNMENTS.exec(command.trim())!;
+      return { name, command, assignments, program };
+    })
+    .filter(({ name, program }) => {
+      const first = program.split(/\s+/)[0] ?? "";
       return first !== "mlj" && first !== "miljo" && (RUNNERS.has(first) || name === "dev");
     })
-    .map(([name, command]) => ({ name, command, compound: /[&|;<>]|\$\(/.test(command) }));
+    .map(({ name, command, assignments, program }) => ({
+      name,
+      command,
+      withMiljo: `${assignments}mlj ${program}`,
+      compound: /[&|;<>]|\$\(/.test(command),
+    }));
 }
 
 export function installCommand(pm: PackageManager): string {
