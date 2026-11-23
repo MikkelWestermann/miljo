@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { NAME_RE } from "./names";
 import { formatValue, parseEntries, type Entry } from "./dotenv";
 import { MiljoError } from "./errors";
-import type { KmsIdentity } from "./providers";
+import { parseIdentity, type KmsIdentity } from "./providers";
 
 /**
  * An environment file is an ordinary .env file:
@@ -24,7 +24,11 @@ export interface Meta {
   kms: KmsIdentity;
   wrappedKey: string;
   keyVersion?: string;
+  /** Fingerprint of the data key. Every value records it too, so values sealed under another data key are spotted by name. */
+  keyId?: string;
 }
+
+export const KEY_ID_RE = /^[0-9a-f]{8}$/;
 
 const HEADER = "#miljo";
 const BANNER = "#miljo encrypted env · names are readable, values need KMS access · edit with `mlj set` or `mlj encrypt`";
@@ -101,9 +105,28 @@ function parseMeta(json: string, where: string): Meta {
     typeof meta.project !== "string" ||
     typeof meta.environment !== "string" ||
     typeof meta.wrappedKey !== "string" ||
-    typeof meta.kms?.provider !== "string"
+    (meta.keyVersion !== undefined && typeof meta.keyVersion !== "string") ||
+    (meta.keyId !== undefined && (typeof meta.keyId !== "string" || !KEY_ID_RE.test(meta.keyId)))
   ) {
     throw new MiljoError(`${where}: malformed #miljo header`);
   }
-  return meta as Meta;
+  // The header is untrusted input: keep only a validated key identity, never commands or endpoints.
+  const kms = parseIdentity(meta.kms);
+  if ("problem" in kms) throw new MiljoError(`${where}: malformed #miljo header: ${kms.problem}`, "restore the header line from git history");
+  return {
+    v: 1,
+    project: meta.project,
+    environment: meta.environment,
+    kms: kms.identity,
+    wrappedKey: meta.wrappedKey,
+    ...(meta.keyVersion !== undefined ? { keyVersion: meta.keyVersion } : {}),
+    ...(meta.keyId !== undefined ? { keyId: meta.keyId } : {}),
+  };
+}
+
+/** Values look like `encrypted:<keyId>:<base64>`; files from before key ids have `encrypted:<base64>`. */
+export function splitEncrypted(value: string): { keyId?: string; blob: string } {
+  const rest = value.slice(ENCRYPTED.length);
+  const colon = rest.indexOf(":"); // base64 never contains ":"
+  return colon < 0 ? { blob: rest } : { keyId: rest.slice(0, colon), blob: rest.slice(colon + 1) };
 }

@@ -1,11 +1,16 @@
 import { randomBytes } from "node:crypto";
 import type { CommandKms } from "../config";
-import { deriveKey, open, seal } from "../crypto";
+import { deriveKey, deriveKeySlow, open, seal } from "../crypto";
 import { MiljoError } from "../errors";
 import { capture } from "../shell";
+import { warn } from "../ui";
 import { wrapAad, type Provider, type WrapContext } from "./types";
 
-const PREFIX = "k1.";
+/** k2: scrypt-stretched secret. k1 (HKDF only) is still unwrapped; `mlj rotate` upgrades it. */
+const PREFIX = "k2.";
+const LEGACY_PREFIX = "k1.";
+/** Shorter secrets get a warning: the salt and sealed key are in git, so they can be guessed offline. */
+const MIN_SECRET_LENGTH = 20;
 
 /**
  * Bring-your-own key management via shell commands. Two modes:
@@ -23,22 +28,30 @@ export function commandProvider(cfg: CommandKms): Provider {
 
   if (cfg.keyCommand) {
     const keyCommand = cfg.keyCommand;
-    const kek = async (ctx: WrapContext, salt: Buffer) => {
-      const secret = await capture(keyCommand, { what: "kms keyCommand", env: env(ctx), required: true });
-      return deriveKey(secret, salt, `miljo/v1/kek/${ctx.project}/${ctx.environment}`);
-    };
+    const secret = (ctx: WrapContext) => capture(keyCommand, { what: "kms keyCommand", env: env(ctx), required: true });
+    const info = (ctx: WrapContext) => `miljo/v1/kek/${ctx.project}/${ctx.environment}`;
     return {
       async wrap(dataKey, ctx) {
+        const value = await secret(ctx);
+        if (value.length < MIN_SECRET_LENGTH) {
+          warn(
+            `the secret printed by keyCommand is only ${value.length} characters. The sealed key is committed to git, ` +
+              `so a short or guessable secret can be brute-forced offline: use a long random one (e.g. 1Password's generator)`,
+          );
+        }
         const salt = randomBytes(16);
-        const blob = seal(await kek(ctx, salt), dataKey, wrapAad(ctx));
+        const blob = seal(deriveKeySlow(value, salt, info(ctx)), dataKey, wrapAad(ctx));
         return { wrapped: PREFIX + Buffer.concat([salt, blob]).toString("base64") };
       },
       async unwrap({ wrapped }, ctx) {
-        if (!wrapped.startsWith(PREFIX)) throw new MiljoError("kms keyCommand: env file was not sealed with a keyCommand");
+        const legacy = wrapped.startsWith(LEGACY_PREFIX);
+        if (!legacy && !wrapped.startsWith(PREFIX)) throw new MiljoError("kms keyCommand: env file was not sealed with a keyCommand");
         const raw = Buffer.from(wrapped.slice(PREFIX.length), "base64");
         const salt = raw.subarray(0, 16);
         try {
-          return open(await kek(ctx, salt), raw.subarray(16), wrapAad(ctx));
+          const value = await secret(ctx);
+          const kek = legacy ? deriveKey(value, salt, info(ctx)) : deriveKeySlow(value, salt, info(ctx));
+          return open(kek, raw.subarray(16), wrapAad(ctx));
         } catch (err) {
           if (err instanceof MiljoError) throw err;
           throw new MiljoError(

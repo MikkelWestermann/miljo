@@ -24,10 +24,10 @@ Each environment is an ordinary `.env.<name>` file, committed to git:
 
 ```sh
 #miljo encrypted env · names are readable, values need KMS access · edit with `mlj set` or `mlj encrypt`
-#miljo {"v":1,"project":"acme-web","environment":"staging","kms":{"provider":"aws","key":"arn:aws:kms:…"},"wrappedKey":"AQICAHh…"}
+#miljo {"v":1,"project":"acme-web","environment":"staging","kms":{"provider":"aws","key":"arn:aws:kms:…"},"wrappedKey":"AQICAHh…","keyId":"3f9a07c2"}
 # Database
-DATABASE_URL=encrypted:5HKVBNnqzoRNL2TmMdhVc/jw7fr8Nkl5…
-STRIPE_SECRET_KEY=encrypted:50qSeMCdQaf1XdtflY7S59I4KnNbXq…
+DATABASE_URL=encrypted:3f9a07c2:5HKVBNnqzoRNL2TmMdhVc/jw7fr8Nkl5…
+STRIPE_SECRET_KEY=encrypted:3f9a07c2:50qSeMCdQaf1XdtflY7S59I4KnNbXq…
 PORT=3000
 ```
 
@@ -38,6 +38,8 @@ The files use envelope encryption, as in Pulumi and dotenvx:
 - Variable names, comments and order stay readable, so diffs, reviews and merges work like a normal `.env` file. Lines without `encrypted:` are plaintext and are injected as-is, which suits non-secrets such as `PORT`.
 
 Each value is bound to its project, environment and name as authenticated data. A ciphertext copied to another variable or environment won't decrypt. If any value fails to decrypt, miljo exits without starting your command.
+
+The header is treated as untrusted input. It only records *which* key wraps the data key. Commands, profiles and endpoints are only ever read from `miljo.json`, and a header that contains them is rejected.
 
 ## Quick start
 
@@ -230,7 +232,7 @@ The built-in providers call each KMS's REST API directly and borrow the login yo
 
 You can plug in anything that can produce a secret, or wrap and unwrap one.
 
-**`keyCommand`**: a command that prints a team secret. miljo derives a key from it with HKDF-SHA256 and wraps the data key locally.
+**`keyCommand`**: a command that prints a team secret. miljo derives a key from it with scrypt and wraps the data key locally. The wrapped key is committed, so anyone who can read the repo can try to guess the secret offline. Use a long random secret; miljo warns when it is shorter than 20 characters.
 
 ```json
 { "provider": "command", "keyCommand": "op read op://Engineering/miljo-dev/password" }
@@ -258,7 +260,7 @@ Commands run through your shell, from the directory you run `mlj` in, with `MILJ
 - **Running the app** needs only *decrypt/unwrap* on the environment's key. **Editing values** (`set`, `encrypt`, `import`, `rotate`) also needs *encrypt/wrap*. `ls`, `rm` and `set --plain` need neither.
 - **Removing someone's IAM access** stops them decrypting from then on. It can't take back credentials they've already seen. When that matters, rotate the underlying credential (the database password and so on), then `mlj set` it.
 - **`mlj rotate -e <env>`** issues a new data key, for example after offboarding someone or moving an environment to its own key. If you change an environment's `kms` in `miljo.json`, miljo keeps unlocking the file with the key the file records, with a warning, until you run `mlj rotate`.
-- **Merge conflicts:** two branches that add different variables merge cleanly. If both branches ran `mlj rotate`, their values were encrypted with different data keys. Resolve that by re-setting the conflicting values on top of one side.
+- **Merges:** two branches that add different variables merge cleanly. `mlj rotate` changes the data key, so values set on another branch in the meantime were encrypted with the old one. Git may merge that without a conflict. Each value records a short fingerprint of its data key (`encrypted:<keyId>:…`), so miljo names exactly which values need `mlj set` again instead of failing on the first one.
 
 ## Distribution
 

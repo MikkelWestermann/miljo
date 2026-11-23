@@ -145,8 +145,8 @@ export async function runWizard(cwd: string, ask: Asker, out: Out = (t) => proce
       out(`  ${dim(`skipping "${c.name}" (${c.command}): it chains commands, so prefix the part that needs secrets yourself`)}\n`);
       continue;
     }
-    if (await ask.confirm(`Run the "${c.name}" script through miljo?  ${dim(`${c.command}  →  mlj ${c.command}`)}`, c.name === "dev")) {
-      scripts.push({ name: c.name, from: c.command, to: `mlj ${c.command}` });
+    if (await ask.confirm(`Run the "${c.name}" script through miljo?  ${dim(`${c.command}  →  ${c.withMiljo}`)}`, c.name === "dev")) {
+      scripts.push({ name: c.name, from: c.command, to: c.withMiljo });
     }
   }
 

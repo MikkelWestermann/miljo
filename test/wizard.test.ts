@@ -98,9 +98,20 @@ describe("detect", () => {
 
   test("script candidates skip chained commands and unrelated tools", () => {
     expect(scriptCandidates({ dev: "next dev", lint: "next lint && tsc", format: "prettier -w .", start: "mlj next start" })).toEqual([
-      { name: "dev", command: "next dev", compound: false },
-      { name: "lint", command: "next lint && tsc", compound: true },
+      { name: "dev", command: "next dev", withMiljo: "mlj next dev", compound: false },
+      { name: "lint", command: "next lint && tsc", withMiljo: "mlj next lint && tsc", compound: true },
     ]);
+  });
+
+  test("mlj goes after leading VAR=value assignments, like the shell would run it", () => {
+    const [dev, serve, done] = scriptCandidates({
+      dev: "PORT=3001 next dev",
+      serve: `NODE_ENV=production LABEL="a b" node server.js`,
+      done: "DEBUG=1 mlj next dev",
+    });
+    expect(dev?.withMiljo).toBe("PORT=3001 mlj next dev");
+    expect(serve?.withMiljo).toBe(`NODE_ENV=production LABEL="a b" mlj node server.js`);
+    expect(done).toBeUndefined();
   });
 });
 
