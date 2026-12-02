@@ -40,7 +40,7 @@ export function deriveKey(secret: string, salt: Buffer, info: string): Buffer {
   return Buffer.from(hkdfSync("sha256", stretched, salt, info, 32));
 }
 
-/** Associated data binding a wrapped data key to its project and environment. */
-export function wrapAad(ctx: { project: string; environment: string }): string {
-  return JSON.stringify(["miljo/v1/key", ctx.project, ctx.environment]);
+/** Associated data binding a wrapped data key to its project and file name. */
+export function wrapAad(ctx: { project: string; name: string }): string {
+  return JSON.stringify(["miljo/v1/key", ctx.project, ctx.name]);
 }

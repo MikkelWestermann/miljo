@@ -1,12 +1,12 @@
 import type { CommandKms, KmsConfig } from "../config";
 import { awsProvider } from "./aws";
 import { azureProvider } from "./azure";
-import { commandProvider } from "./command";
+import { commandProvider, onePasswordProvider } from "./command";
 import { gcpProvider } from "./gcp";
 
 export interface WrapContext {
   project: string;
-  environment: string;
+  name: string;
 }
 
 export interface WrappedKey {
@@ -24,7 +24,7 @@ export interface Provider {
 
 /**
  * Which key an env file is sealed with, recorded in its header. Deliberately
- * excludes commands and endpoints: those only ever come from miljo.json.
+ * excludes commands and endpoints: those never come from an env file.
  */
 export interface KmsIdentity {
   provider: KmsConfig["provider"];
@@ -45,7 +45,7 @@ export function describeKms(kms: KmsIdentity | KmsConfig): string {
   return command ? `command \`${command}\`` : "custom command";
 }
 
-/** `untrusted`: the key comes from an env file's header rather than miljo.json (a file sealed before the config changed). */
+/** `untrusted`: the key comes from an env file's header rather than from you (flags, variables, miljo.json). */
 export function createProvider(kms: KmsConfig, untrusted = false): Provider {
   switch (kms.provider) {
     case "aws":
@@ -54,6 +54,8 @@ export function createProvider(kms: KmsConfig, untrusted = false): Provider {
       return gcpProvider(kms);
     case "azure":
       return azureProvider(kms, untrusted);
+    case "1password":
+      return onePasswordProvider(kms);
     case "command":
       return commandProvider(kms);
   }

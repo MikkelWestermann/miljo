@@ -1,13 +1,13 @@
 import { createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
 import { hostname } from "node:os";
-import { ENVIRONMENT_RE, PROJECT_RE } from "./config";
+import { PROJECT_RE } from "./config";
 import { open, seal } from "./crypto";
 import { MiljoError } from "./errors";
 import { dropPending, savePending, storeKey, type Pending } from "./machine";
 import { dim } from "./ui";
 
 /*
- * Pairing hands an environment's data key to another machine (a VPS, an agent
+ * Pairing hands an env file's data key to another machine (a VPS, an agent
  * sandbox) through a relay, without git and without giving that machine any
  * cloud credentials.
  *
@@ -37,7 +37,10 @@ export interface PairingCode {
   publicKey: string;
   machine: string;
   project: string;
-  environment: string;
+  /** Name the file's values are bound to (its header's "name"). */
+  name: string;
+  /** The env file, relative to the project root. */
+  file: string;
   /** Fingerprint of the data key the box's env file uses, so both sides agree on the file version. */
   keyId: string;
   expiresAt: string;
@@ -46,7 +49,7 @@ export interface PairingCode {
 const b64url = (buf: Buffer) => buf.toString("base64url");
 
 export function encodeCode(code: PairingCode): string {
-  const short = { r: code.relay, m: code.mailbox, k: code.publicKey, n: code.machine, p: code.project, e: code.environment, i: code.keyId, x: code.expiresAt };
+  const short = { r: code.relay, m: code.mailbox, k: code.publicKey, n: code.machine, p: code.project, e: code.name, f: code.file, i: code.keyId, x: code.expiresAt };
   return CODE_PREFIX + b64url(Buffer.from(JSON.stringify(short)));
 }
 
@@ -60,7 +63,7 @@ export function decodeCode(text: string): PairingCode {
   } catch {
     throw bad();
   }
-  const fields = ["r", "m", "k", "n", "p", "e", "i", "x"] as const;
+  const fields = ["r", "m", "k", "n", "p", "e", "f", "i", "x"] as const;
   if (!s || fields.some((f) => typeof s[f] !== "string")) throw bad();
   const code: PairingCode = {
     relay: s.r as string,
@@ -68,7 +71,8 @@ export function decodeCode(text: string): PairingCode {
     publicKey: s.k as string,
     machine: machineName(s.n as string),
     project: s.p as string,
-    environment: s.e as string,
+    name: s.e as string,
+    file: s.f as string,
     keyId: s.i as string,
     expiresAt: s.x as string,
   };
@@ -77,7 +81,9 @@ export function decodeCode(text: string): PairingCode {
     !/^[\w-]{43}$/.test(code.publicKey) ||
     !/^[0-9a-f]{8}$/.test(code.keyId) ||
     !PROJECT_RE.test(code.project) ||
-    !ENVIRONMENT_RE.test(code.environment) ||
+    !/^[\w.-]+$/.test(code.name) ||
+    !SAFE_PATH.test(code.file) ||
+    code.file.split("/").includes("..") ||
     Number.isNaN(Date.parse(code.expiresAt))
   ) {
     throw bad();
@@ -107,8 +113,11 @@ export function machineName(name?: string): string {
   return clean || "machine";
 }
 
-const grantAad = (c: { project: string; environment: string; keyId: string; mailbox: string }) =>
-  JSON.stringify(["miljo/v1/grant", c.project, c.environment, c.keyId, c.mailbox]);
+const grantAad = (c: { project: string; name: string; keyId: string; mailbox: string }) =>
+  JSON.stringify(["miljo/v1/grant", c.project, c.name, c.keyId, c.mailbox]);
+
+/** A relative path of ordinary file name characters (no leading slash). */
+const SAFE_PATH = /^[\w.-]+(\/[\w.-]+)*$/;
 
 function grantKey(privateKey: Parameters<typeof createPrivateKey>[0], peerPublic: string, ephemeralPublic: string, boxPublic: string): Buffer {
   const shared = diffieHellman({
@@ -118,14 +127,15 @@ function grantKey(privateKey: Parameters<typeof createPrivateKey>[0], peerPublic
   return Buffer.from(hkdfSync("sha256", shared, Buffer.from(`${ephemeralPublic}.${boxPublic}`), "miljo/v1/grant-key", 32));
 }
 
-/** Box side: a new pairing for this project/environment. Saves the private half locally. */
-export function startPairing(opts: { project: string; environment: string; keyId: string; relay: string; machine?: string }): { code: string; pending: Pending } {
+/** Box side: a new pairing for this env file. Saves the private half locally. */
+export function startPairing(opts: { project: string; name: string; file: string; keyId: string; relay: string; machine?: string }): { code: string; pending: Pending } {
   const { privateKey } = generateKeyPairSync("x25519");
   const jwk = privateKey.export({ format: "jwk" }) as { d: string; x: string };
   const readToken = b64url(randomBytes(32));
   const pending: Pending = {
     project: opts.project,
-    environment: opts.environment,
+    name: opts.name,
+    file: opts.file,
     keyId: opts.keyId,
     machine: machineName(opts.machine),
     relay: relayBase(opts.relay),
@@ -146,7 +156,8 @@ export function pairingCode(p: Pending): string {
     publicKey: p.privateKey.x,
     machine: p.machine,
     project: p.project,
-    environment: p.environment,
+    name: p.name,
+    file: p.file,
     keyId: p.keyId,
     expiresAt: p.expiresAt,
   });
@@ -155,7 +166,7 @@ export function pairingCode(p: Pending): string {
 /** Tell the user how to grant this machine access (on stderr, so a command's stdout stays clean). */
 export function printGrantInstructions(p: Pending, out: (text: string) => void = (t) => process.stderr.write(t)): void {
   const minutes = Math.max(1, Math.round((Date.parse(p.expiresAt) - Date.now()) / 60_000));
-  out(`\nTo give "${p.machine}" access to ${p.project}/${p.environment}, run this on a machine that can decrypt it,\n`);
+  out(`\nTo give "${p.machine}" access to ${p.file}, run this on a machine that can decrypt it,\n`);
   out(`in a checkout of ${p.project} ${dim(`(valid for ${minutes} more minute${minutes === 1 ? "" : "s"})`)}:\n\n`);
   out(`  mlj grant ${pairingCode(p)}\n\n`);
 }
@@ -204,7 +215,7 @@ export async function collectGrant(p: Pending, verify: (key: Buffer) => void): P
     if (err instanceof MiljoError) throw err;
     throw new MiljoError("received a pairing grant that doesn't open the env file, so it was ignored", "run `mlj pair` again");
   }
-  storeKey({ project: p.project, environment: p.environment, keyId: p.keyId, key: key.toString("base64"), machine: p.machine, pairedAt: new Date().toISOString() });
+  storeKey({ project: p.project, name: p.name, keyId: p.keyId, key: key.toString("base64"), machine: p.machine, pairedAt: new Date().toISOString() });
   return key;
 }
 

@@ -73,7 +73,7 @@ const happyPath = (): [string, string | boolean][] => [
   ["Project name", ""],
   ["Where should the encryption key live", "command"],
   ["Command that prints the shared secret", "printenv TEAM_SECRET"],
-  ["Name of the shared environment", ""],
+  ["Encrypted env file", ""],
   ["Import existing values into .env.dev", ""],
   ["Keep a personal", ""],
   ["Personal overrides file", ""],
@@ -129,13 +129,14 @@ describe("setup wizard", () => {
     expect(out).toContain("NEXT_PUBLIC_");
     expect(out).toContain("pnpm add -D mlj");
 
+    // Only what can't live in the env file: the custom command and the overrides file.
     expect(JSON.parse(readFileSync(join(dir, "miljo.json"), "utf8"))).toEqual({
-      project: "acme-web",
       kms: { provider: "command", keyCommand: "printenv TEAM_SECRET" },
-      environments: { dev: { localOverrides: ".env.local" } },
+      local: ".env.local",
     });
 
     const shared = EnvFile.parse(readFileSync(join(dir, ".env.dev"), "utf8"), ".env.dev");
+    expect(shared.meta).toMatchObject({ project: "acme-web", name: "dev", kms: { provider: "command" } });
     expect([...shared.vars().keys()]).toEqual(["DATABASE_URL", "STRIPE_KEY"]);
     expect([...shared.vars().values()].every((v) => v.startsWith("encrypted:"))).toBe(true);
 
@@ -180,12 +181,12 @@ describe("setup wizard", () => {
   test("warns about env names the framework loads by itself", async () => {
     const dir = nextApp();
     const steps = happyPath();
-    steps.splice(3, 1, ["Name of the shared environment", "development"], ["Use .env.development anyway", true]);
+    steps.splice(3, 1, ["Encrypted env file", ".env.development"], ["Use .env.development anyway", true]);
     steps[5] = ["Import existing values into .env.development", ""];
     let out = "";
     await runWizard(dir, scripted(steps), (t) => (out += t));
     expect(out).toContain("Next.js loads .env.development by itself");
-    expect(JSON.parse(readFileSync(join(dir, "miljo.json"), "utf8")).defaultEnvironment).toBe("development");
+    expect(JSON.parse(readFileSync(join(dir, "miljo.json"), "utf8")).file).toBe(".env.development");
   });
 
   describe("creating the key", () => {
@@ -227,10 +228,11 @@ esac`,
       expect(fake.calls()).toContain(
         "op item create --category password --vault Engineering --title miljo acme-web --generate-password=letters,digits,40 --format json",
       );
-      expect(Object.keys(JSON.parse(readFileSync(join(dir, "miljo.json"), "utf8")))).toEqual(["project", "kms", "environments"]);
-      expect(JSON.parse(readFileSync(join(dir, "miljo.json"), "utf8")).kms).toEqual({
-        provider: "command",
-        keyCommand: 'op read "op://Engineering/itm123/password"',
+      // The 1Password reference lives in the env file's header; miljo.json only has the overrides file.
+      expect(JSON.parse(readFileSync(join(dir, "miljo.json"), "utf8"))).toEqual({ local: ".env.local" });
+      expect(EnvFile.parse(readFileSync(join(dir, ".env.dev"), "utf8"), ".env.dev").meta!.kms).toEqual({
+        provider: "1password",
+        key: "op://Engineering/itm123/password",
       });
       expect(out).toContain("checked that the key can decrypt it again");
     });
@@ -270,7 +272,7 @@ esac`,
       steps[steps.length - 1] = ["Apply these changes", false];
       let out = "";
       await runWizard(dir, scripted(steps), (t) => (out += t));
-      expect(out).toContain("key aws arn:aws:kms:eu-west-1:111122223333:key/k1");
+      expect(out).toContain("with aws arn:aws:kms:eu-west-1:111122223333:key/k1");
       expect(out).not.toContain("new key");
     });
   });

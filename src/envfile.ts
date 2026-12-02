@@ -3,10 +3,10 @@ import { MiljoError } from "./errors";
 import type { KmsIdentity } from "./providers";
 
 /**
- * An environment file is an ordinary .env file:
+ * An env file is an ordinary .env file:
  *
  *   #miljo encrypted env · names are readable, values need KMS access · edit with `mlj set`
- *   #miljo {"v":1,"project":"acme-web","environment":"staging","kms":{…},"wrappedKey":"…","keyId":"3f9a07c2"}
+ *   #miljo {"v":1,"project":"acme-web","name":"staging","kms":{…},"wrappedKey":"…","keyId":"3f9a07c2"}
  *   # Database
  *   DATABASE_URL=encrypted:3f9a07c2:5HKVBNnqzoRNL2TmMdhVc…
  *   PORT=3000
@@ -18,7 +18,8 @@ import type { KmsIdentity } from "./providers";
 export interface Meta {
   v: 1;
   project: string;
-  environment: string;
+  /** Label the values are bound to (from the file name when it was created), so ciphertext can't move between files. */
+  name: string;
   kms: KmsIdentity;
   wrappedKey: string;
   /** Exact key version used to wrap, when the provider needs it to unwrap (Azure). */
@@ -34,11 +35,12 @@ export const isEncrypted = (value: string) => value.startsWith("encrypted:");
 
 const BANNER = "#miljo encrypted env · names are readable, values need KMS access · edit with `mlj set` or `mlj encrypt`";
 
-/** Fields a header may name per provider. Commands, profiles and endpoints only ever come from miljo.json. */
+/** Fields a header may name per provider. Commands, profiles and endpoints never come from an env file. */
 const IDENTITY_FIELDS: Record<KmsIdentity["provider"], string[]> = {
   aws: ["provider", "key", "region"],
   gcp: ["provider", "key"],
   azure: ["provider", "key"],
+  "1password": ["provider", "key"],
   command: ["provider"],
 };
 
@@ -102,16 +104,16 @@ function parseMeta(json: string, where: string): Meta {
   } catch (err) {
     throw malformed((err as Error).message);
   }
-  const { v, project, environment, kms, wrappedKey, keyVersion, keyId } = meta ?? {};
-  if (v !== 1 || [project, environment, wrappedKey, keyId].some((s) => typeof s !== "string") || !["string", "undefined"].includes(typeof keyVersion)) {
-    throw malformed("expected v, project, environment, wrappedKey and keyId");
+  const { v, project, name, kms, wrappedKey, keyVersion, keyId } = meta ?? {};
+  if (v !== 1 || [project, name, wrappedKey, keyId].some((s) => typeof s !== "string") || !["string", "undefined"].includes(typeof keyVersion)) {
+    throw malformed("expected v, project, name, wrappedKey and keyId");
   }
   const allowed: string[] | undefined = Object.hasOwn(IDENTITY_FIELDS, kms?.provider) ? IDENTITY_FIELDS[kms.provider as KmsIdentity["provider"]] : undefined;
   if (!allowed) throw malformed(`unknown provider ${JSON.stringify(kms?.provider)}`);
   for (const [field, value] of Object.entries(kms)) {
-    if (!allowed.includes(field)) throw malformed(`unexpected field "kms.${field}" (commands and endpoints only come from miljo.json)`);
+    if (!allowed.includes(field)) throw malformed(`unexpected field "kms.${field}" (commands and endpoints never come from an env file)`);
     if (typeof value !== "string" || !value) throw malformed(`"kms.${field}" must be a non-empty string`);
   }
   if (allowed.includes("key") && !kms.key) throw malformed(`"kms.key" is required for provider "${kms.provider}"`);
-  return { v, project, environment, kms, wrappedKey, keyVersion, keyId };
+  return { v, project, name, kms, wrappedKey, keyVersion, keyId };
 }

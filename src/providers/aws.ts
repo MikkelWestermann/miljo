@@ -13,7 +13,7 @@ const LOGIN_HINT = "make sure the AWS CLI v2 is installed and you are logged in 
  * which supports SSO, profiles, assume-role, etc.
  */
 export function awsProvider(cfg: AwsKms): Provider {
-  const context = (ctx: WrapContext) => ({ "miljo-project": ctx.project, "miljo-environment": ctx.environment });
+  const context = (ctx: WrapContext) => ({ "miljo-project": ctx.project, "miljo-name": ctx.name });
   return {
     async wrap(dataKey, ctx) {
       const out = await call(cfg, "Encrypt", { KeyId: cfg.key, Plaintext: dataKey.toString("base64"), EncryptionContext: context(ctx) });
