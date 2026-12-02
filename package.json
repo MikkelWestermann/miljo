@@ -3,6 +3,12 @@
   "version": "0.1.0",
   "description": "Share your dev environment through git, encrypted with the KMS you already have. `mlj next dev`.",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MikkelWestermann/miljo.git"
+  },
+  "homepage": "https://github.com/MikkelWestermann/miljo#readme",
+  "bugs": "https://github.com/MikkelWestermann/miljo/issues",
   "bin": {
     "mlj": "dist/mlj.js",
     "miljo": "dist/mlj.js",
