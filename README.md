@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  Zero dependencies · no cloud SDKs · one file, ~30 KB download
+  Zero dependencies · no cloud SDKs · one file, ~35 KB download
 </p>
 
 ---
@@ -42,7 +42,7 @@ Coding agents broke the old `.env` workflow in two ways.
 
 **Agents read everything in the repo.** A plaintext `.env` is one file read away from a model's context window, a log or a pasted snippet. With miljo the committed file holds only ciphertext. Values are decrypted into the process when it starts and never written to disk.
 
-**Access is just IAM, for agents too.** Give a sandbox's role decrypt on the dev key and nothing else. Production gets its own key that agents never touch (see [Environments](#environments)), and revoking access is one IAM change.
+**Agent machines don't need your cloud login.** On a VPS, a remote T3 Code server or an agent sandbox, just run your app. When the machine can't decrypt, miljo prints an `mlj grant` command; run it on your laptop to approve. The machine gets the dev environment's key and nothing else: no cloud credentials, no access to other environments, and every worktree on it just works (see [Other machines](#other-machines-mlj-pair)). Or, if the machine runs in your cloud, give its role decrypt on the dev key.
 
 miljo isn't a sandbox. An agent running commands as you, with your cloud login, can decrypt what you can (`mlj get NAME`), and personal values in `.env.local` stay plaintext. Scope what agents can reach through the credentials you give them.
 
@@ -62,7 +62,7 @@ miljo borrows from tools that got this right:
 npm i -D mlj-cli      # or bun add -d / pnpm add -D
 ```
 
-**Zero dependencies.** The package is a single ~56 KB file (~30 KB download) with nothing in `dependencies`, so installing it adds no transitive packages to your lockfile and nothing to audit beyond miljo itself. It talks to each KMS over its REST API, so you don't need any cloud SDKs either.
+**Zero dependencies.** The package is a single ~67 KB file (~35 KB download) with nothing in `dependencies`, so installing it adds no transitive packages to your lockfile and nothing to audit beyond miljo itself. It talks to each KMS over its REST API, so you don't need any cloud SDKs either.
 
 Wrap the commands that need your env:
 
@@ -223,6 +223,57 @@ miljo creates keys with the provider's own CLI, so it uses your existing login, 
 
 In `mlj init` you pick the region, project or vault. `mlj envs add <name> --new-key` puts the new key next to the top-level one: the same AWS region and profile, Google Cloud key ring, Key Vault, or 1Password vault. Afterwards miljo prints the command or step that grants teammates access, for example `gcloud kms keys add-iam-policy-binding … --role roles/cloudkms.cryptoKeyEncrypterDecrypter`. It never changes access itself. Who can decrypt is your decision.
 
+## Other machines (`mlj pair`)
+
+A VPS, a remote dev server or an agent sandbox can run your app without any cloud credentials. There's nothing to set up: run your app there as usual, and when miljo can't decrypt, it tells you what to run on a machine that can:
+
+```sh
+# on the VPS
+$ npm run dev
+miljo: this machine can't decrypt acme-web/dev yet
+  gcp access token: `gcloud auth print-access-token` exited with code 1
+
+To give "devbox" access to acme-web/dev, run this on a machine that can decrypt it,
+in a checkout of acme-web (valid for 10 more minutes):
+
+  mlj grant mlj1_eyJyIjoiaHR0cHM6Ly9…
+
+waiting for it… (Ctrl+C is fine: running mlj here again picks it up later)
+```
+
+```sh
+# on your laptop
+$ mlj grant mlj1_eyJyIjoiaHR0cHM6Ly9…
+? Give "devbox" access to acme-web/dev? Anything running there will be able to read its values (y/N) y
+[miljo] sent: "devbox" can now decrypt acme-web/dev (through relay…, end-to-end encrypted)
+```
+
+The VPS picks the key up and the app starts. When an agent runs the command instead, there's no terminal to wait in, so miljo prints the same instructions and exits; the agent shows you the `mlj grant` line, and its next run works. Running again before you grant shows the same code. `mlj pair` does the same thing ahead of time.
+
+miljo tries, in order: a key this machine already has, the KMS with whatever cloud login the machine has, and only then pairing. After pairing, the machine decrypts locally: no KMS call, no relay, nothing to log in to. In CI (`$CI` set) miljo never offers pairing.
+
+- **Per machine, not per checkout.** The key is stored for your OS user (`~/.local/share/miljo`, readable only by you), so every clone and worktree of the project on that machine uses it.
+- **One environment at a time.** Pairing for `dev` gives nothing for `staging` or `prod`.
+- **Revoking:** `mlj rotate -e dev` on a machine with KMS access gives the environment a new data key. Every paired machine then has to pair again. As with any revocation, rotate the actual credentials too if the machine shouldn't keep what it has already seen. `mlj unpair` on the machine just deletes its key.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/MikkelWestermann/miljo/main/assets/pairing-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/MikkelWestermann/miljo/main/assets/pairing-light.svg">
+    <img src="https://raw.githubusercontent.com/MikkelWestermann/miljo/main/assets/pairing-light.svg" alt="Pairing: the VPS makes a throwaway keypair and shows a code; you copy it to your laptop, which unlocks the data key with the KMS, seals it to the VPS's public key and drops it in a relay mailbox; the VPS collects it with a token only it knows, opens it, checks it against .env.dev and stores it." width="960">
+  </picture>
+</p>
+
+How it stays secure:
+
+- `mlj pair` makes a throwaway X25519 keypair. The code holds only its **public** key and a mailbox id.
+- `mlj grant` unlocks the data key with your own KMS access, seals it to that public key (X25519 + HKDF + AES-256-GCM, bound to the project and environment) and leaves it in the mailbox. Only the machine holding the private key can open it.
+- The relay only ever holds that sealed blob, for at most 10 minutes. It can't swap in its own key, because `mlj grant` takes the public key from the code you pasted. It can't hand the mailbox to anyone else either, because collecting it needs a token only the pairing machine has.
+- Someone who sees the code could drop a fake key in the mailbox. The machine only accepts a key that decrypts the values already in its env file, so a fake one is rejected.
+- Only run `mlj grant` with codes from machines you control: whoever made the code gets the environment.
+
+The relay is a ~100-line Cloudflare Worker in [`relay/`](relay/). Deploy your own and point miljo at it with `"relay": "https://…"` in `miljo.json`, `$MILJO_RELAY` or `--relay`.
+
 ## Commands
 
 | Command | |
@@ -240,6 +291,9 @@ In `mlj init` you pick the region, project or vault. `mlj envs add <name> --new-
 | `mlj export [--format dotenv\|json\|shell]` | Print everything decrypted, e.g. `eval "$(mlj export --format shell)"`. |
 | `mlj shell` | Open `$SHELL` with the env loaded. |
 | `mlj rotate` | Generate a new data key and re-wrap it with the environment's configured KMS. |
+| `mlj pair [--name <machine>]` | Pair ahead of time. Usually unnecessary: any command that can’t decrypt offers pairing itself. See [Other machines](#other-machines-mlj-pair). |
+| `mlj grant <code> [--yes]` | On a machine with access: send the environment's data key to the machine that printed the code. |
+| `mlj unpair` | Delete this machine's stored key for the environment. |
 
 Options go **before** the command you run: `mlj -e staging --override vite`.
 
@@ -317,12 +371,13 @@ Commands run through your shell, from the directory you run `mlj` in, with `MILJ
 
 - **Running the app** needs only *decrypt/unwrap* on the environment's key. **Editing values** (`set`, `encrypt`, `import`, `rotate`) also needs *encrypt/wrap*. `ls`, `rm` and `set --plain` need neither.
 - **Removing someone's IAM access** stops them decrypting from then on. It can't take back credentials they've already seen. When that matters, rotate the underlying credential (the database password and so on), then `mlj set` it.
+- **Paired machines** (`mlj pair`) hold the environment's data key itself, so removing IAM access doesn't affect them. `mlj rotate` does: it cuts off every paired machine at once.
 - **`mlj rotate -e <env>`** issues a new data key, for example after offboarding someone or moving an environment to its own key. If you change an environment's `kms` in `miljo.json`, miljo keeps unlocking the file with the key the file records, with a warning, until you run `mlj rotate`.
 - **Merges:** two branches that add different variables merge cleanly. `mlj rotate` changes the data key, so values set on another branch in the meantime were encrypted with the old one. Git may merge that without a conflict. Each value records a short fingerprint of its data key (`encrypted:<keyId>:…`), so miljo names exactly which values need `mlj set` again instead of failing on the first one.
 
 ## Distribution
 
-- **npm (default):** the package ships `dist/mlj.js`, a single ~56 KB bundle with no dependencies. It runs on Node ≥ 18 or Bun, so as a dev dependency it costs almost nothing.
+- **npm (default):** the package ships `dist/mlj.js`, a single ~67 KB bundle with no dependencies. It runs on Node ≥ 18 or Bun, so as a dev dependency it costs almost nothing.
 - **Standalone binaries:** `bun run compile` builds self-contained executables for linux, macOS and Windows (x64/arm64) in `dist/bin/`. They're about 80 MB each because they embed the Bun runtime. Use them for GitHub releases or non-JS projects. They're built with `.env` autoloading disabled, so only miljo decides what reaches your command.
 
 ```sh

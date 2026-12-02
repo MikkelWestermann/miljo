@@ -8,10 +8,12 @@ import { formatValue } from "./dotenv";
 import { EnvFile, isEncrypted, NAME_RE } from "./envfile";
 import { MiljoError } from "./errors";
 import { accessHint, createKey, deriveNewKey, describeNewKey } from "./keys";
+import { forgetKeys, storedKey } from "./machine";
+import { decodeCode, pairingCode, printGrantInstructions, sendGrant, startPairing, waitForGrant } from "./pairing";
 import { describeKms } from "./providers";
 import { exec } from "./run";
 import { dim, display, promptHidden, terminalAsker } from "./ui";
-import { dataKey, decryptFile, encryptValue, loadEnv, readEnvFile, requireEnvFile, rotateFile, unlock, writeEnvFile } from "./vault";
+import { dataKey, decryptFile, encryptValue, loadEnv, readEnvFile, relayFor, requireEnvFile, rotateFile, unlock, verifyDataKey, writeEnvFile } from "./vault";
 import { runWizard } from "./wizard";
 
 const HELP = `miljo ${pkg.version}: share your dev env through git, encrypted with your own KMS
@@ -39,11 +41,19 @@ Values
   mlj rotate                             new data key, re-wrapped with the configured KMS
   mlj shell                              open $SHELL with the env loaded
 
+Other machines (a VPS or agent sandbox, without cloud credentials)
+                                         any command that can't decrypt prints an \`mlj grant\` command
+                                         to run on a machine with access; in a terminal it then waits
+  mlj pair [--name <machine>]            the same, ahead of time (prints the grant command on stdout)
+  mlj grant <code> [--yes]               on a machine with access: sends it the environment's data key
+  mlj unpair                             on that machine: forget its key for this environment
+
 Options
   -e, --env <name>      environment (default: $MILJO_ENV, then "defaultEnvironment" or "dev")
   -f, --file <path>     select the environment by its file instead, e.g. -f .env.staging
   -c, --config <path>   config file (default: nearest ${CONFIG_FILE})
   --override            decrypted values replace variables already set in the shell
+  --relay <url>         relay for pair/grant (default: $MILJO_RELAY, then "relay" in ${CONFIG_FILE})
   -q, --quiet           no status output
   -h, --help            show help
   -v, --version         show version
@@ -58,10 +68,13 @@ export interface Flags {
   key?: string;
   project?: string;
   local?: string;
+  name?: string;
+  relay?: string;
   override?: boolean;
   plain?: boolean;
   check?: boolean;
   newKey?: boolean;
+  yes?: boolean;
   quiet?: boolean;
   help?: boolean;
   version?: boolean;
@@ -79,12 +92,16 @@ const VALUE_FLAGS: Record<string, keyof Flags> = {
   "--key": "key",
   "--project": "project",
   "--local": "local",
+  "--name": "name",
+  "--relay": "relay",
 };
 const BOOL_FLAGS: Record<string, keyof Flags> = {
   "--override": "override",
   "--plain": "plain",
   "--check": "check",
   "--new-key": "newKey",
+  "-y": "yes",
+  "--yes": "yes",
   "-q": "quiet",
   "--quiet": "quiet",
   "-h": "help",
@@ -312,7 +329,8 @@ async function envs(flags: Flags, args: string[]) {
     if (flags.check) {
       if (!file) row.push("n/a (not created)");
       else if (!file.meta || plain === all.length) row.push("n/a (nothing encrypted)");
-      else row.push(await unlock(ctx, file.meta).then(() => "yes", (err: Error) => `no: ${err.message.split("\n")[0]!.slice(0, 100)}`));
+      else if (storedKey(ctx.project, name, file.meta.keyId)) row.push("yes (this machine is paired)");
+      else row.push(await unlock(ctx, file.meta, { pair: false }).then(() => "yes", (err: Error) => `no: ${err.message.split("\n")[0]!.slice(0, 100)}`));
     }
     rows.push(row);
   }
@@ -386,6 +404,85 @@ async function init(flags: Flags) {
   info(flags, `created ${display(path)}. Next: mlj import <file> or mlj set NAME, then commit ${CONFIG_FILE} and .env.${env}`);
 }
 
+/**
+ * Pair this machine ahead of time. Usually unnecessary: any mlj command that
+ * can't decrypt offers the same thing. Here the code goes to stdout, for scripts.
+ */
+async function pair(flags: Flags, args: string[]) {
+  if (args.length) throw new MiljoError("usage: mlj pair [-e <env>] [--name <machine>] [--relay <url>]");
+  const ctx = selectContext(flags);
+  const file = requireEnvFile(ctx);
+  if (!file.meta || ![...file.vars().values()].some(isEncrypted)) {
+    throw new MiljoError(`${display(ctx.file)} has no encrypted values yet, so there's nothing to pair for`);
+  }
+  if (storedKey(ctx.project, ctx.environment, file.meta.keyId)) {
+    return info(flags, `this machine is already paired for ${ctx.project}/${ctx.environment}`);
+  }
+  const relay = relayFor(ctx, flags.relay);
+  if (!relay) {
+    throw new MiljoError(
+      "no relay configured for pairing",
+      `deploy the relay (relay/ in the miljo repo), then set "relay" in ${CONFIG_FILE}, $MILJO_RELAY, or pass --relay <url>`,
+    );
+  }
+  const { pending } = startPairing({ project: ctx.project, environment: ctx.environment, keyId: file.meta.keyId, relay, machine: flags.name });
+  if (!isatty(0) || !isatty(2)) {
+    process.stdout.write(`mlj grant ${pairingCode(pending)}\n`);
+    return info(flags, "run that on a machine with access, in a checkout of the project. After that, mlj here picks the key up by itself");
+  }
+  printGrantInstructions(pending);
+  await waitForGrant(pending, (k) => verifyDataKey(ctx, readEnvFile(ctx)!, k));
+  info(flags, `paired: this machine can now decrypt ${ctx.project}/${ctx.environment}`);
+}
+
+/** On a machine with access: send the data key to the machine that printed the code. */
+async function grant(flags: Flags, args: string[]) {
+  const [text] = args;
+  if (!text || args.length > 1) throw new MiljoError("usage: mlj grant <code>");
+  const code = decodeCode(text);
+  if (Date.parse(code.expiresAt) <= Date.now()) throw new MiljoError("this pairing code has expired", `run \`mlj pair\` on ${code.machine} again`);
+  const config = loadConfig(flags.config);
+  if (config.raw.project !== code.project) {
+    throw new MiljoError(
+      `this code is for project "${code.project}", but ${display(config.path)} is "${config.raw.project}"`,
+      `run \`mlj grant\` in a checkout of ${code.project}`,
+    );
+  }
+  const ctx = resolveContext(config, code.environment);
+  const file = requireEnvFile(ctx);
+  if (!file.meta) throw new MiljoError(`${display(ctx.file)} has no encrypted values`);
+  if (file.meta.keyId !== code.keyId) {
+    throw new MiljoError(
+      `${display(ctx.file)} here uses data key ${file.meta.keyId}, but ${code.machine}'s copy uses ${code.keyId}`,
+      `get both checkouts onto the same version (e.g. git pull), then run \`mlj pair\` on ${code.machine} again`,
+    );
+  }
+  const what = `${code.project}/${code.environment}`;
+  if (!flags.yes) {
+    if (!isatty(0) || !isatty(2)) throw new MiljoError("refusing to grant access without confirmation", "run it in a terminal, or pass --yes");
+    const asker = terminalAsker();
+    let ok: boolean;
+    try {
+      ok = await asker.confirm(`Give "${code.machine}" access to ${what}? Anything running there will be able to read its values`, false);
+    } finally {
+      asker.close();
+    }
+    if (!ok) return info(flags, "cancelled");
+  }
+  const key = await unlock(ctx, file.meta, { pair: false });
+  await sendGrant(code, key);
+  info(flags, `sent: "${code.machine}" can now decrypt ${what} (through ${new URL(code.relay).host}, end-to-end encrypted)`);
+  info(flags, `to revoke it later: \`mlj rotate -e ${code.environment}\` and commit. Every paired machine then has to pair again`);
+}
+
+/** Forget this machine's key for the environment. Revoking for real is `mlj rotate`. */
+function unpair(flags: Flags, args: string[]) {
+  if (args.length) throw new MiljoError("usage: mlj unpair [-e <env>]");
+  const ctx = selectContext(flags);
+  const removed = forgetKeys(ctx.project, ctx.environment);
+  info(flags, removed ? `this machine forgot its key for ${ctx.project}/${ctx.environment}` : `this machine wasn't paired for ${ctx.project}/${ctx.environment}`);
+}
+
 const COMMANDS: Record<string, (flags: Flags, args: string[]) => unknown> = {
   help: () => process.stdout.write(HELP),
   run,
@@ -405,6 +502,9 @@ const COMMANDS: Record<string, (flags: Flags, args: string[]) => unknown> = {
   export: exportValues,
   rotate,
   envs,
+  pair,
+  grant,
+  unpair,
 };
 
 export async function main(argv: string[]): Promise<void> {

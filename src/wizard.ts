@@ -181,7 +181,7 @@ async function apply(p: Plan, d: Detection, out: Out) {
     const key = await dataKey(ctx, file);
     for (const [name, value] of file.vars()) if (!isEncrypted(value)) file.set(name, encryptValue(ctx, key, name, value));
     for (const [name, value] of Object.entries(p.shared)) file.set(name, encryptValue(ctx, key, name, value));
-    await unlock(ctx, file.meta!);
+    await unlock(ctx, file.meta!, { pair: false });
   } catch (err) {
     if (!(err instanceof MiljoError)) throw err;
     throw new MiljoError(
