@@ -34,13 +34,25 @@ npm install && npm run dev
 
 That's the whole onboarding. There's no passphrase, nothing to paste, and no plaintext written to disk.
 
+### Built for coding agents
+
+Coding agents broke the old `.env` workflow in two ways.
+
+**Every agent gets a fresh checkout.** Claude Code, Codex, Cursor and friends spin up git worktrees and cloud sandboxes to work in parallel. A git-ignored `.env` isn't in any of them, so the agent's first `npm run dev` crashes and someone copies secrets around by hand. With miljo the env is committed, so every worktree and sandbox has it. If the agent's environment can use the key, the app just runs.
+
+**Agents read everything in the repo.** A plaintext `.env` is one file read away from a model's context window, a log or a pasted snippet. With miljo the committed file holds only ciphertext. Values are decrypted into the process when it starts and never written to disk.
+
+**Access is just IAM, for agents too.** Give a sandbox's role decrypt on the dev key and nothing else. Production gets its own key that agents never touch (see [Environments](#environments)), and revoking access is one IAM change.
+
+miljo isn't a sandbox. An agent running commands as you, with your cloud login, can decrypt what you can (`mlj get NAME`), and personal values in `.env.local` stay plaintext. Scope what agents can reach through the credentials you give them.
+
 ### Where the idea comes from
 
 miljo borrows from tools that got this right:
 
 - **[dotenvx](https://dotenvx.com)** showed that an encrypted `.env` can be committed and still look like a `.env`, with readable names, encrypted values and normal diffs. miljo keeps that format. The difference is that there's no private key to hand out: the key that unlocks the file sits in your KMS.
 - **[Pulumi secrets](https://www.pulumi.com/docs/iac/concepts/secrets/)** use envelope encryption: a per-stack data key wrapped by AWS KMS, GCP KMS, Azure Key Vault or a passphrase. miljo does the same per environment, so a launch costs one KMS call and permissions are managed where you already manage them.
-- **Theo's talk on pushing your env to git** made the case that secrets belong in the repo next to the code, as long as they're encrypted and access is handled somewhere sensible. miljo is our attempt at doing that with as little ceremony as possible.
+- **[Theo on why we can't commit `.env` files](https://www.youtube.com/shorts/hkWc6ubZlP8)** made the case that secrets belong in the repo next to the code, as long as they're encrypted and access is handled somewhere sensible. miljo is our attempt at doing that with as little ceremony as possible.
 
 *Miljø* is Danish and Norwegian for "environment".
 
