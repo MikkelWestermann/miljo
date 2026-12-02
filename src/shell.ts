@@ -1,7 +1,6 @@
-import { spawn, type ChildProcess, type StdioOptions } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess, type StdioOptions } from "node:child_process";
+import { dirname } from "node:path";
 import { MiljoError } from "./errors";
-
-const quoteWin = (arg: string) => (/[\s"&|<>^]/.test(arg) ? `"${arg.replace(/"/g, '""')}"` : arg);
 
 /** For messages: argv as you'd type it in a POSIX shell. */
 export function formatArgv(argv: string[]): string {
@@ -9,13 +8,16 @@ export function formatArgv(argv: string[]): string {
 }
 
 /**
- * A string is a shell command line (user config); argv runs without a shell,
- * so its arguments stay data. Windows needs a shell to find .cmd shims
+ * A string is a shell command line (from miljo.json); argv runs without a
+ * shell, so its arguments stay data. Windows needs a shell to find .cmd shims
  * (next.cmd, az.cmd, ...), so argv is quoted for it there.
  */
 export function spawnCommand(command: string | string[], opts: { stdio: StdioOptions; env?: NodeJS.ProcessEnv }): ChildProcess {
   if (typeof command === "string") return spawn(command, { ...opts, shell: true });
-  if (process.platform === "win32") return spawn(command.map(quoteWin).join(" "), { ...opts, shell: true });
+  if (process.platform === "win32") {
+    const line = command.map((a) => (/[\s"&|<>^]/.test(a) ? `"${a.replace(/"/g, '""')}"` : a)).join(" ");
+    return spawn(line, { ...opts, shell: true });
+  }
   return spawn(command[0]!, command.slice(1), opts);
 }
 
@@ -57,4 +59,10 @@ export function capture(command: string | string[], opts: CaptureOptions): Promi
       child.stdin!.end(opts.input);
     }
   });
+}
+
+/** Whether git ignores `path` (which may not exist yet). undefined outside a repo or without git. */
+export function gitIgnored(path: string): boolean | undefined {
+  const { status } = spawnSync("git", ["check-ignore", "-q", path], { cwd: dirname(path), stdio: "ignore" });
+  return status === 0 ? true : status === 1 ? false : undefined;
 }

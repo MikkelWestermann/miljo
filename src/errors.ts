@@ -5,6 +5,5 @@ export class MiljoError extends Error {
     readonly hint?: string,
   ) {
     super(message);
-    this.name = "MiljoError";
   }
 }

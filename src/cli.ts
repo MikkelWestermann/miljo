@@ -1,29 +1,16 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import { isatty } from "node:tty";
 import pkg from "../package.json" with { type: "json" };
-import {
-  addEnvironment,
-  checkNewEnvironment,
-  CONFIG_FILE,
-  display,
-  environmentNames,
-  loadConfig,
-  resolveContext,
-  selectContext,
-  validateKms,
-  type Context,
-  type KmsConfig,
-} from "./config";
+import { CONFIG_FILE, ENVIRONMENT_RE, loadConfig, resolveContext, selectContext, validateKms, type ConfigFile, type KmsConfig } from "./config";
 import { detect } from "./detect";
-import { parseDotenv, serializeDotenv, serializeShell } from "./dotenv";
-import { EnvFile, isEncrypted } from "./envfile";
+import { formatValue } from "./dotenv";
+import { EnvFile, isEncrypted, NAME_RE } from "./envfile";
 import { MiljoError } from "./errors";
 import { accessHint, createKey, deriveNewKey, describeNewKey } from "./keys";
-import { NAME_RE } from "./names";
 import { describeKms } from "./providers";
-import { exec, mergeEnv, withLocalBins } from "./run";
-import { dim, promptHidden, readStdin, terminalAsker } from "./ui";
+import { exec } from "./run";
+import { dim, display, promptHidden, terminalAsker } from "./ui";
 import { dataKey, decryptFile, encryptValue, loadEnv, readEnvFile, requireEnvFile, rotateFile, unlock, writeEnvFile } from "./vault";
 import { runWizard } from "./wizard";
 
@@ -62,24 +49,25 @@ Options
   -v, --version         show version
 `;
 
-const COMMANDS = new Set([
-  "run",
-  "init",
-  "set",
-  "get",
-  "ls",
-  "list",
-  "rm",
-  "unset",
-  "encrypt",
-  "import",
-  "export",
-  "rotate",
-  "shell",
-  "envs",
-  "help",
-]);
-const VALUE_FLAGS: Record<string, string> = {
+export interface Flags {
+  env?: string;
+  file?: string;
+  config?: string;
+  format?: string;
+  provider?: string;
+  key?: string;
+  project?: string;
+  local?: string;
+  override?: boolean;
+  plain?: boolean;
+  check?: boolean;
+  newKey?: boolean;
+  quiet?: boolean;
+  help?: boolean;
+  version?: boolean;
+}
+
+const VALUE_FLAGS: Record<string, keyof Flags> = {
   "-e": "env",
   "--env": "env",
   "-f": "file",
@@ -92,7 +80,7 @@ const VALUE_FLAGS: Record<string, string> = {
   "--project": "project",
   "--local": "local",
 };
-const BOOL_FLAGS: Record<string, string> = {
+const BOOL_FLAGS: Record<string, keyof Flags> = {
   "--override": "override",
   "--plain": "plain",
   "--check": "check",
@@ -105,143 +93,122 @@ const BOOL_FLAGS: Record<string, string> = {
   "--version": "version",
 };
 
-type Flags = Record<string, string | boolean | undefined>;
-export interface Parsed {
-  command: string;
-  flags: Flags;
-  positionals: string[];
-  /** Child argv for run/shell. */
-  passthrough: string[];
-}
+/**
+ * Options before the first word belong to mlj. A word that isn't a subcommand
+ * starts the command to run, and everything from there on is passed to it.
+ */
+export function parseArgs(argv: string[]): { command: string; flags: Flags; args: string[] } {
+  const flags: Record<string, string | boolean> = {};
+  const isFlag = (i: number) => argv[i]?.startsWith("-") && argv[i] !== "-" && argv[i] !== "--";
+  /** Read the option at argv[i]; returns the index after it. */
+  const option = (i: number): number => {
+    const arg = argv[i]!;
+    const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const name = eq > 0 ? arg.slice(0, eq) : arg;
+    if (VALUE_FLAGS[name]) {
+      const value = eq > 0 ? arg.slice(eq + 1) : argv[i + 1];
+      if (value === undefined) throw new MiljoError(`${name} needs a value`);
+      flags[VALUE_FLAGS[name]] = value;
+      return eq > 0 ? i + 1 : i + 2;
+    }
+    if (BOOL_FLAGS[name] && eq < 0) {
+      flags[BOOL_FLAGS[name]] = true;
+      return i + 1;
+    }
+    throw new MiljoError(`unknown option ${name}`, "options for the command you run go after its name, e.g. `mlj next dev --turbo`");
+  };
 
-function consumeFlag(argv: string[], i: number, flags: Flags): number {
-  const arg = argv[i]!;
-  const eq = arg.indexOf("=");
-  const name = arg.startsWith("--") && eq > 0 ? arg.slice(0, eq) : arg;
-  if (VALUE_FLAGS[name]) {
-    const value = eq > 0 && name !== arg ? arg.slice(eq + 1) : argv[i + 1];
-    if (value === undefined) throw new MiljoError(`${name} needs a value`);
-    flags[VALUE_FLAGS[name]] = value;
-    return name !== arg ? i + 1 : i + 2;
-  }
-  if (BOOL_FLAGS[name] && name === arg) {
-    flags[BOOL_FLAGS[name]] = true;
-    return i + 1;
-  }
-  throw new MiljoError(`unknown option ${name}`, "options for the command you run go after its name, e.g. `mlj next dev --turbo`");
-}
-
-export function parseArgs(argv: string[]): Parsed {
-  const flags: Flags = {};
   let i = 0;
-  const isFlag = (a: string) => a.startsWith("-") && a !== "-" && a !== "--";
-
-  while (i < argv.length && isFlag(argv[i]!)) i = consumeFlag(argv, i, flags);
-  if (argv[i] === "--") return { command: "run", flags, positionals: [], passthrough: argv.slice(i + 1) };
+  while (isFlag(i)) i = option(i);
   const word = argv[i];
-  if (word === undefined) {
-    return { command: flags.version ? "version" : "help", flags, positionals: [], passthrough: [] };
-  }
-  if (!COMMANDS.has(word)) return { command: "run", flags, positionals: [], passthrough: argv.slice(i) };
+  if (word === undefined) return { command: "help", flags, args: [] };
+  if (word === "--") return { command: "run", flags, args: argv.slice(i + 1) };
+  if (!Object.hasOwn(COMMANDS, word)) return { command: "run", flags, args: argv.slice(i) };
   i++;
 
   if (word === "run" || word === "shell") {
-    while (i < argv.length && isFlag(argv[i]!)) i = consumeFlag(argv, i, flags);
-    if (argv[i] === "--") i++;
-    return { command: word, flags, positionals: [], passthrough: argv.slice(i) };
+    while (isFlag(i)) i = option(i);
+    return { command: word, flags, args: argv.slice(argv[i] === "--" ? i + 1 : i) };
   }
-
-  const positionals: string[] = [];
+  const args: string[] = [];
   while (i < argv.length) {
-    const arg = argv[i]!;
-    if (arg === "--") {
-      positionals.push(...argv.slice(i + 1));
+    if (argv[i] === "--") {
+      args.push(...argv.slice(i + 1));
       break;
     }
-    if (isFlag(arg)) i = consumeFlag(argv, i, flags);
-    else {
-      positionals.push(arg);
-      i++;
-    }
+    if (isFlag(i)) i = option(i);
+    else args.push(argv[i++]!);
   }
-  return { command: word, flags, positionals, passthrough: [] };
-}
-
-function context(flags: Flags): Context {
-  return selectContext({
-    cwd: process.cwd(),
-    config: flags.config as string,
-    env: flags.env as string,
-    file: flags.file as string,
-  });
+  return { command: word, flags, args };
 }
 
 function info(flags: Flags, message: string) {
   if (!flags.quiet) process.stderr.write(`${dim("[miljo]")} ${message}\n`);
 }
 
-function checkName(name: string) {
-  if (!NAME_RE.test(name)) throw new MiljoError(`invalid variable name "${name}"`);
-}
-
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 function kmsFromFlags(flags: Flags): KmsConfig | undefined {
-  const provider = flags.provider as string | undefined;
-  const key = flags.key as string | undefined;
-  if (!provider && !key) return undefined;
-  if (!provider || !key) throw new MiljoError("--provider and --key go together");
-  const kms = (provider === "command" ? { provider, keyCommand: key } : { provider, key }) as KmsConfig;
-  validateKms(kms);
+  if (!flags.provider && !flags.key) return undefined;
+  if (!flags.provider || !flags.key) throw new MiljoError("--provider and --key go together");
+  const kms = flags.provider === "command" ? { provider: "command", keyCommand: flags.key } : { provider: flags.provider, key: flags.key };
+  validateKms(kms, "--provider");
   return kms;
 }
 
 async function run(flags: Flags, argv: string[]) {
   if (argv.length === 0) throw new MiljoError("no command given", "usage: mlj [options] <command> [args...]");
-  const ctx = context(flags);
+  const ctx = selectContext(flags);
   const { values, overridden } = await loadEnv(ctx);
-  const { env, injected, kept } = mergeEnv(process.env, values, Boolean(flags.override));
-  const parts = [`injected ${plural(injected, "variable")}`];
-  if (overridden.length && ctx.localOverrides) {
+  // Variables already set (shell exports, CI) win, like dotenv, unless --override.
+  const env = flags.override ? { ...process.env, ...values } : { ...values, ...process.env };
+  const kept = flags.override ? 0 : Object.keys(values).filter((name) => process.env[name] !== undefined).length;
+
+  const parts = [`injected ${plural(Object.keys(values).length - kept, "variable")}`];
+  if (overridden.length) {
     const names = overridden.length > 4 ? `${overridden.slice(0, 4).join(", ")}, …` : overridden.join(", ");
-    parts.push(`${display(ctx.localOverrides)}: ${names}`);
+    parts.push(`${display(ctx.localOverrides!)}: ${names}`);
   }
   if (kept) parts.push(`kept ${kept} already set in your shell (--override replaces them)`);
   info(flags, `${ctx.environment} (${display(ctx.file)}): ${parts.join(" · ")}`);
-  await exec(argv, withLocalBins(env, process.cwd()));
+  await exec(argv, env);
 }
 
 async function set(flags: Flags, args: string[]) {
   if (args.length === 0) throw new MiljoError("nothing to set", "usage: mlj set NAME [NAME=value ...]");
-  const ctx = context(flags);
-  const entries: [string, string][] = [];
-  const toPrompt: string[] = [];
+  const ctx = selectContext(flags);
+  const values = new Map<string, string | undefined>();
   for (const arg of args) {
     const eq = arg.indexOf("=");
-    if (eq > 0) entries.push([arg.slice(0, eq), arg.slice(eq + 1)]);
-    else toPrompt.push(arg);
+    values.set(eq > 0 ? arg.slice(0, eq) : arg, eq > 0 ? arg.slice(eq + 1) : undefined);
   }
-  [...entries.map(([n]) => n), ...toPrompt].forEach(checkName);
+  const invalid = [...values.keys()].find((name) => !NAME_RE.test(name));
+  if (invalid) throw new MiljoError(`invalid variable name "${invalid}"`);
 
-  if (toPrompt.length && !isatty(0)) {
-    if (toPrompt.length > 1) throw new MiljoError("can only read one value from stdin at a time");
-    entries.push([toPrompt[0]!, (await readStdin()).replace(/\r?\n$/, "")]);
-    toPrompt.length = 0;
+  const missing = [...values.keys()].filter((name) => values.get(name) === undefined);
+  if (missing.length && !isatty(0)) {
+    if (missing.length > 1) throw new MiljoError("can only read one value from stdin at a time");
+    let input = "";
+    process.stdin.setEncoding("utf8");
+    for await (const chunk of process.stdin) input += chunk;
+    values.set(missing[0]!, input.replace(/\r?\n$/, ""));
   }
 
   const file = readEnvFile(ctx) ?? new EnvFile();
-  // Unlock before prompting so missing KMS access fails before anyone types a secret.
-  const { key, created } = flags.plain ? { key: undefined, created: false } : await dataKey(ctx, file);
-  for (const name of toPrompt) entries.push([name, await promptHidden(`${name}: `)]);
-  for (const [name, value] of entries) file.set(name, key ? encryptValue(ctx, key, name, value) : value);
-  writeEnvFile(ctx, file, { newlyEncrypted: created });
-  info(flags, `set ${entries.map(([n]) => n).join(", ")}${flags.plain ? " (plaintext)" : ""} in ${display(ctx.file)}`);
+  // Unlock before prompting, so missing KMS access fails before anyone types a secret.
+  const key = flags.plain ? undefined : await dataKey(ctx, file);
+  for (const [name, given] of values) {
+    const value = given ?? (await promptHidden(`${name}: `));
+    file.set(name, key ? encryptValue(ctx, key, name, value) : value);
+  }
+  writeEnvFile(ctx, file);
+  info(flags, `set ${[...values.keys()].join(", ")}${flags.plain ? " (plaintext)" : ""} in ${display(ctx.file)}`);
 }
 
 async function get(flags: Flags, args: string[]) {
   const [name] = args;
   if (!name || args.length > 1) throw new MiljoError("usage: mlj get NAME");
-  const ctx = context(flags);
+  const ctx = selectContext(flags);
   const file = requireEnvFile(ctx);
   const value = file.vars().get(name);
   if (value === undefined) throw new MiljoError(`${name} is not set in ${ctx.environment}`);
@@ -249,7 +216,7 @@ async function get(flags: Flags, args: string[]) {
 }
 
 function list(flags: Flags) {
-  const ctx = context(flags);
+  const ctx = selectContext(flags);
   const vars = readEnvFile(ctx)?.vars() ?? new Map<string, string>();
   if (vars.size === 0) info(flags, `no values in ${ctx.environment} yet`);
   for (const [name, value] of vars) process.stdout.write(isEncrypted(value) ? `${name}\n` : `${name}  ${dim("(plaintext)")}\n`);
@@ -257,7 +224,7 @@ function list(flags: Flags) {
 
 function remove(flags: Flags, names: string[]) {
   if (names.length === 0) throw new MiljoError("usage: mlj rm NAME...");
-  const ctx = context(flags);
+  const ctx = selectContext(flags);
   const file = requireEnvFile(ctx);
   const missing = names.filter((n) => !file.vars().has(n));
   if (missing.length) throw new MiljoError(`not set in ${ctx.environment}: ${missing.join(", ")}`);
@@ -267,21 +234,20 @@ function remove(flags: Flags, names: string[]) {
 }
 
 async function encrypt(flags: Flags, names: string[]) {
-  const ctx = context(flags);
+  const ctx = selectContext(flags);
   const file = readEnvFile(ctx);
   if (!file) {
     throw new MiljoError(`${display(ctx.file)} does not exist`, `create it, or add values with \`mlj set NAME -e ${ctx.environment}\``);
   }
   const vars = file.vars();
-  names.forEach(checkName);
   const missing = names.filter((n) => !vars.has(n));
   if (missing.length) throw new MiljoError(`not in ${display(ctx.file)}: ${missing.join(", ")}`);
   const targets = [...vars].filter(([name, value]) => !isEncrypted(value) && (names.length === 0 || names.includes(name)));
   if (targets.length === 0 && file.meta) return info(flags, `nothing to encrypt in ${display(ctx.file)}`);
 
-  const { key, created } = await dataKey(ctx, file);
+  const key = await dataKey(ctx, file);
   for (const [name, value] of targets) file.set(name, encryptValue(ctx, key, name, value));
-  writeEnvFile(ctx, file, { newlyEncrypted: created });
+  writeEnvFile(ctx, file);
   info(flags, `encrypted ${plural(targets.length, "value")} in ${display(ctx.file)} (${describeKms(ctx.kms)})`);
 }
 
@@ -289,37 +255,32 @@ async function importFile(flags: Flags, args: string[]) {
   const [path] = args;
   if (!path || args.length > 1) throw new MiljoError("usage: mlj import <file>");
   if (!existsSync(path)) throw new MiljoError(`${path} does not exist`);
-  const ctx = context(flags);
+  const ctx = selectContext(flags);
   if (resolve(path) === ctx.file) {
     throw new MiljoError(`${path} is the ${ctx.environment} file itself`, `use \`mlj encrypt -e ${ctx.environment}\` to encrypt it in place`);
   }
-  const values = parseDotenv(readFileSync(path, "utf8"));
-  Object.keys(values).forEach(checkName);
+  const values = EnvFile.parse(readFileSync(path, "utf8"), path).vars();
   const file = readEnvFile(ctx) ?? new EnvFile();
-  const existing = file.vars();
-  const { key, created } = await dataKey(ctx, file);
-  let added = 0;
-  for (const [name, value] of Object.entries(values)) {
-    if (!existing.has(name)) added++;
-    file.set(name, encryptValue(ctx, key, name, value));
-  }
-  writeEnvFile(ctx, file, { newlyEncrypted: created });
-  const updated = Object.keys(values).length - added;
-  info(flags, `imported ${plural(added, "new value")} and updated ${updated} in ${display(ctx.file)}`);
+  const added = [...values.keys()].filter((name) => !file.vars().has(name)).length;
+  const key = await dataKey(ctx, file);
+  for (const [name, value] of values) file.set(name, encryptValue(ctx, key, name, value));
+  writeEnvFile(ctx, file);
+  info(flags, `imported ${plural(added, "new value")} and updated ${values.size - added} in ${display(ctx.file)}`);
   info(flags, `you can now delete ${path}, or keep it out of git`);
 }
 
 async function exportValues(flags: Flags) {
-  const format = (flags.format as string) ?? "dotenv";
+  const format = flags.format ?? "dotenv";
   if (!["dotenv", "json", "shell"].includes(format)) throw new MiljoError(`unknown format "${format}" (expected dotenv, json or shell)`);
-  const { values } = await loadEnv(context(flags));
+  const { values } = await loadEnv(selectContext(flags));
+  const entries = Object.entries(values);
   if (format === "json") process.stdout.write(`${JSON.stringify(values, null, 2)}\n`);
-  else if (format === "shell") process.stdout.write(serializeShell(values));
-  else process.stdout.write(serializeDotenv(values));
+  else if (format === "shell") process.stdout.write(entries.map(([name, value]) => `export ${name}='${value.replace(/'/g, `'\\''`)}'\n`).join(""));
+  else process.stdout.write(entries.map(([name, value]) => `${name}=${formatValue(value)}\n`).join(""));
 }
 
 async function rotate(flags: Flags) {
-  const ctx = context(flags);
+  const ctx = selectContext(flags);
   const file = requireEnvFile(ctx);
   const count = await rotateFile(ctx, file);
   writeEnvFile(ctx, file);
@@ -330,72 +291,47 @@ async function rotate(flags: Flags) {
 async function envs(flags: Flags, args: string[]) {
   if (args[0] === "add") return addEnv(flags, args.slice(1));
   if (args.length) throw new MiljoError(`unknown subcommand "envs ${args[0]}"`, "usage: mlj envs [--check] | mlj envs add <name>");
-  const config = loadConfig({ cwd: process.cwd(), config: flags.config as string });
-  const current = (flags.env as string) || process.env.MILJO_ENV || config.defaultEnvironment;
-
-  const contexts = environmentNames(config).map((name) => {
-    try {
-      return { name, ctx: resolveContext(config, name) };
-    } catch (err) {
-      return { name, error: (err as Error).message };
-    }
-  });
-  const byKey = new Map<string, string[]>();
-  for (const { name, ctx } of contexts) {
-    if (!ctx) continue;
-    const id = JSON.stringify(ctx.kms);
-    byKey.set(id, [...(byKey.get(id) ?? []), name]);
-  }
+  const config = loadConfig(flags.config);
+  const current = flags.env || process.env.MILJO_ENV || config.defaultEnvironment;
+  const contexts = config.environments.map((name) => resolveContext(config, name));
 
   const rows: string[][] = [["", "ENV", "FILE", "KEY", "VALUES", ...(flags.check ? ["ACCESS"] : [])]];
-  for (const { name, ctx, error } of contexts) {
-    const marker = name === current ? "*" : "";
-    if (!ctx) {
-      rows.push([marker, name, "", `error: ${error}`, ""]);
-      continue;
+  for (const ctx of contexts) {
+    const name = ctx.environment;
+    const sharedWith = contexts.filter((c) => c !== ctx && JSON.stringify(c.kms) === JSON.stringify(ctx.kms)).map((c) => c.environment);
+    const file = readEnvFile(ctx);
+    const all = [...(file?.vars().values() ?? [])];
+    const plain = all.filter((v) => !isEncrypted(v)).length;
+    const row = [
+      name === current ? "*" : "",
+      name,
+      display(ctx.file),
+      describeKms(ctx.kms) + (sharedWith.length ? ` (same key as ${sharedWith.join(", ")})` : ""),
+      !file ? "not created" : !file.meta ? `${plain} plaintext (run mlj encrypt -e ${name})` : plain ? `${all.length} (${plain} plaintext)` : `${all.length}`,
+    ];
+    if (flags.check) {
+      if (!file) row.push("n/a (not created)");
+      else if (!file.meta || plain === all.length) row.push("n/a (nothing encrypted)");
+      else row.push(await unlock(ctx, file.meta).then(() => "yes", (err: Error) => `no: ${err.message.split("\n")[0]!.slice(0, 100)}`));
     }
-    const sharedWith = byKey.get(JSON.stringify(ctx.kms))!.filter((n) => n !== name);
-    const keyLabel = describeKms(ctx.kms) + (sharedWith.length ? ` (same key as ${sharedWith.join(", ")})` : "");
-    let values = "not created";
-    let access = "";
-    try {
-      const file = readEnvFile(ctx);
-      if (file) {
-        const all = [...file.vars().values()];
-        const plain = all.filter((v) => !isEncrypted(v)).length;
-        values = !file.meta ? `${plain} plaintext (run mlj encrypt -e ${name})` : plain ? `${all.length} (${plain} plaintext)` : `${all.length}`;
-        if (flags.check) {
-          access = file.meta && all.length > plain ? await checkAccess(ctx, file) : "n/a (nothing encrypted)";
-        }
-      } else if (flags.check) access = "n/a (not created)";
-    } catch (err) {
-      values = `error: ${(err as Error).message}`;
-    }
-    rows.push([marker, name, display(ctx.file), keyLabel, values, ...(flags.check ? [access] : [])]);
+    rows.push(row);
   }
-  const widths = rows[0]!.map((_, col) => Math.max(...rows.map((r) => (r[col] ?? "").length)));
+  const widths = rows[0]!.map((_, col) => Math.max(...rows.map((r) => r[col]!.length)));
   for (const row of rows) process.stdout.write(`${row.map((cell, col) => cell.padEnd(widths[col]!)).join("  ").trimEnd()}\n`);
-}
-
-async function checkAccess(ctx: Context, file: EnvFile): Promise<string> {
-  try {
-    await unlock(ctx, file.meta!);
-    return "yes";
-  } catch (err) {
-    return `no: ${(err as Error).message.split("\n")[0]!.slice(0, 100)}`;
-  }
 }
 
 async function addEnv(flags: Flags, args: string[]) {
   const [name] = args;
   const usage = "usage: mlj envs add <name> [--new-key | --provider <p> --key <key>] [-f <file>]";
   if (!name || args.length > 1) throw new MiljoError(usage);
-  const config = loadConfig({ cwd: process.cwd(), config: flags.config as string });
+  const config = loadConfig(flags.config);
+  if (!ENVIRONMENT_RE.test(name)) throw new MiljoError(`invalid environment name "${name}"`);
+  if (config.environments.includes(name)) throw new MiljoError(`environment "${name}" already exists`);
+
   let kms = kmsFromFlags(flags);
   if (flags.newKey) {
     if (kms) throw new MiljoError("use either --new-key or --provider/--key", usage);
-    checkNewEnvironment(config, name);
-    const newKey = config.raw.kms && deriveNewKey(config.raw.kms, config.project, name);
+    const newKey = config.raw.kms && deriveNewKey(config.raw.kms, config.raw.project, name);
     if (!newKey) {
       throw new MiljoError(
         `--new-key creates the key next to the top-level key in ${CONFIG_FILE}, which must be aws, gcp, azure or 1Password (\`op read\`)`,
@@ -403,13 +339,16 @@ async function addEnv(flags: Flags, args: string[]) {
       );
     }
     info(flags, `creating ${describeNewKey(newKey)}`);
-    kms = await createKey(newKey, { log: (command) => info(flags, `$ ${command}`) });
+    kms = await createKey(newKey, (command) => info(flags, `$ ${command}`));
   }
-  const file = flags.file ? relative(config.root, resolve(flags.file as string)) : undefined;
-  addEnvironment(config, name, { ...(file ? { file } : {}), ...(kms ? { kms } : {}) });
-  const ctx = resolveContext(config, name);
+  if (!kms && !config.raw.kms) throw new MiljoError(`there is no top-level "kms" to share`, "pass --provider and --key");
 
-  info(flags, `added environment "${name}" (${display(ctx.file)}) to ${display(config.configPath)}`);
+  const file = flags.file && relative(dirname(config.path), resolve(flags.file));
+  config.raw.environments = { ...config.raw.environments, [name]: { file, kms } };
+  writeFileSync(config.path, `${JSON.stringify(config.raw, null, 2)}\n`);
+  const ctx = resolveContext(loadConfig(config.path), name);
+
+  info(flags, `added environment "${name}" (${display(ctx.file)}) to ${display(config.path)}`);
   if (kms) {
     info(flags, `only people with access to its key can read it. They need`);
     for (const line of accessHint(kms)) info(flags, `  ${line}`);
@@ -417,8 +356,8 @@ async function addEnv(flags: Flags, args: string[]) {
     info(flags, `it shares the default key: anyone who can decrypt ${config.defaultEnvironment} can decrypt ${name}.`);
     info(flags, "to give it its own key, add it with --new-key (or --provider/--key) instead");
   }
-  const existing = readEnvFile(ctx);
-  info(flags, existing && !existing.meta ? `next: mlj encrypt -e ${name}` : `next: mlj set NAME -e ${name}  (or mlj import .env.${name}.local -e ${name})`);
+  const plaintext = [...(readEnvFile(ctx)?.vars().values() ?? [])].some((v) => !isEncrypted(v));
+  info(flags, plaintext ? `next: mlj encrypt -e ${name}` : `next: mlj set NAME -e ${name}  (or mlj import .env.${name}.local -e ${name})`);
 }
 
 /** Guided setup in a terminal; otherwise (CI, templates) from flags alone. */
@@ -432,54 +371,45 @@ async function init(flags: Flags) {
       asker.close();
     }
   }
-  const path = resolve((flags.config as string) ?? CONFIG_FILE);
+  const path = resolve(flags.config ?? CONFIG_FILE);
   if (existsSync(path)) throw new MiljoError(`${display(path)} already exists`, "add environments with `mlj envs add <name>`");
   const kms = kmsFromFlags(flags);
   if (!kms) throw new MiljoError("missing --provider and --key", "run `mlj init` in a terminal for guided setup, or e.g. mlj init --provider aws --key arn:aws:kms:…");
-  const env = (flags.env as string) || "dev";
-  const local = flags.local as string | undefined;
-  const config = {
-    project: (flags.project as string) || detect(process.cwd()).projectName,
+  const env = flags.env || "dev";
+  const config: ConfigFile = {
+    project: flags.project || detect(process.cwd()).projectName,
     kms,
-    ...(env !== "dev" ? { defaultEnvironment: env } : {}),
-    ...(local ? { environments: { [env]: { localOverrides: local } } } : {}),
+    defaultEnvironment: env !== "dev" ? env : undefined,
+    environments: flags.local ? { [env]: { localOverrides: flags.local } } : undefined,
   };
   writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
   info(flags, `created ${display(path)}. Next: mlj import <file> or mlj set NAME, then commit ${CONFIG_FILE} and .env.${env}`);
 }
 
+const COMMANDS: Record<string, (flags: Flags, args: string[]) => unknown> = {
+  help: () => process.stdout.write(HELP),
+  run,
+  shell: (flags, args) => {
+    const shell = process.env.SHELL || (process.platform === "win32" ? process.env.COMSPEC || "cmd.exe" : "/bin/sh");
+    return run(flags, args.length ? args : [shell]);
+  },
+  init,
+  set,
+  get,
+  ls: list,
+  list,
+  rm: remove,
+  unset: remove,
+  encrypt,
+  import: importFile,
+  export: exportValues,
+  rotate,
+  envs,
+};
+
 export async function main(argv: string[]): Promise<void> {
-  const { command, flags, positionals, passthrough } = parseArgs(argv);
-  if (flags.help || command === "help") return void process.stdout.write(HELP);
-  if (flags.version || command === "version") return void process.stdout.write(`${pkg.version}\n`);
-  switch (command) {
-    case "run":
-      return run(flags, passthrough);
-    case "shell": {
-      const shell = process.env.SHELL || (process.platform === "win32" ? process.env.COMSPEC || "cmd.exe" : "/bin/sh");
-      return run(flags, passthrough.length ? passthrough : [shell]);
-    }
-    case "init":
-      return init(flags);
-    case "set":
-      return set(flags, positionals);
-    case "get":
-      return get(flags, positionals);
-    case "ls":
-    case "list":
-      return list(flags);
-    case "rm":
-    case "unset":
-      return remove(flags, positionals);
-    case "encrypt":
-      return encrypt(flags, positionals);
-    case "import":
-      return importFile(flags, positionals);
-    case "export":
-      return exportValues(flags);
-    case "rotate":
-      return rotate(flags);
-    case "envs":
-      return envs(flags, positionals);
-  }
+  const { command, flags, args } = parseArgs(argv);
+  if (flags.help) return void process.stdout.write(HELP);
+  if (flags.version) return void process.stdout.write(`${pkg.version}\n`);
+  await COMMANDS[command]!(flags, args);
 }

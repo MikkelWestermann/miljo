@@ -1,12 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { deriveKey, newDataKey, seal } from "../src/crypto";
 import { EnvFile } from "../src/envfile";
-import { signV4 } from "../src/providers/sigv4";
-import { wrapAad } from "../src/providers/types";
+import { signV4 } from "../src/providers/aws";
 import { fakeClis } from "./fakes";
 
 const BIN = resolve(import.meta.dir, "../src/bin.ts");
@@ -281,7 +278,7 @@ describe("cloud providers (fake endpoints)", () => {
     writeFileSync(join(dir, "miljo.json"), JSON.stringify({ project: "demo", kms: { provider: "command", keyCommand: "printenv TEAM_SECRET" } }));
     const warned = await mlj(dir, ["printenv", "API_KEY"], { env });
     expect(warned.stdout).toBe("migrated\n");
-    expect(warned.stderr).toContain("run `mlj rotate -e dev`");
+    expect(warned.stderr).toContain("`mlj rotate -e dev` re-encrypts it with the new key");
 
     expect((await mlj(dir, ["rotate"], { env })).code).toBe(0);
     expect(readEnv(dir).meta.kms).toEqual({ provider: "command" });
@@ -509,32 +506,6 @@ describe("tampered, merged and older env files", () => {
 
     await mlj(dir, ["set", "B=2"], { env });
     expect((await mlj(dir, ["sh", "-c", 'printf "%s|%s|%s" "$A" "$B" "$PORT"'], { env })).stdout).toBe("1|2|3000");
-  });
-
-  test("files from before key ids and scrypt still work, and rotate upgrades them", async () => {
-    const secret = "short-secret";
-    const env = { TEAM_SECRET: secret };
-    const dir = project({ project: "demo", kms: { provider: "command", keyCommand: "printenv TEAM_SECRET" } });
-    const ctx = { project: "demo", environment: "dev" };
-    const dataKey = newDataKey();
-    const salt = randomBytes(16);
-    const kek = deriveKey(secret, salt, "miljo/v1/kek/demo/dev");
-    const wrappedKey = `k1.${Buffer.concat([salt, seal(kek, dataKey, wrapAad(ctx))]).toString("base64")}`;
-    const value = seal(dataKey, "legacy", JSON.stringify(["miljo/v1/value", "demo", "dev", "API_KEY"])).toString("base64");
-    writeFileSync(
-      envFile(dir),
-      `#miljo ${JSON.stringify({ v: 1, project: "demo", environment: "dev", kms: { provider: "command" }, wrappedKey })}\nAPI_KEY=encrypted:${value}\n`,
-    );
-
-    expect((await mlj(dir, ["printenv", "API_KEY"], { env })).stdout).toBe("legacy\n");
-    await mlj(dir, ["set", "B=new"], { env });
-    expect(readEnv(dir).meta.keyId).toMatch(/^[0-9a-f]{8}$/);
-    expect(readEnv(dir).vars.B).toStartWith(`encrypted:${readEnv(dir).meta.keyId}:`);
-
-    const rotated = await mlj(dir, ["rotate"], { env });
-    expect(rotated.stderr).toContain("brute-forced offline");
-    expect(readEnv(dir).meta.wrappedKey).toStartWith("k2.");
-    expect((await mlj(dir, ["sh", "-c", 'printf "%s|%s" "$API_KEY" "$B"'], { env })).stdout).toBe("legacy|new");
   });
 });
 

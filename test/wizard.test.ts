@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,9 +11,6 @@ import { runWizard } from "../src/wizard";
 const BIN = resolve(import.meta.dir, "../src/bin.ts");
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
-beforeEach(() => {
-  process.exitCode = 0;
-});
 
 /** A Next.js app with a git repo, Next's default `.env*` ignore rule and secrets in .env.local. */
 function nextApp(): string {
@@ -171,10 +168,7 @@ describe("setup wizard", () => {
     const dir = nextApp();
     const steps = happyPath();
     steps[2] = ["Command that prints the shared secret", "printenv MISSING_SECRET"];
-    let out = "";
-    await runWizard(dir, scripted(steps), (t) => (out += t));
-    expect(out).toContain("could not use the key");
-    expect(process.exitCode).toBe(1);
+    await expect(runWizard(dir, scripted(steps), () => {})).rejects.toThrow("could not use the key");
     expect(existsSync(join(dir, ".env.dev"))).toBe(false);
     expect(readFileSync(join(dir, ".env.local"), "utf8")).toContain("DATABASE_URL=postgres://localhost/acme");
     expect(JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).scripts.dev).toBe("next dev --turbo");
@@ -253,13 +247,10 @@ esac`,
       const steps = happyPath();
       steps.splice(1, 2, ["Where should the encryption key live", "aws"], ["Which KMS key", "new"], ["AWS region for the key", ""]);
       let out = "";
-      await runWizard(dir, scripted(steps), (t) => (out += t));
+      await expect(runWizard(dir, scripted(steps), (t) => (out += t))).rejects.toThrow("AccessDeniedException");
       // The alias is taken, so the new key gets the next free one; the region comes from the aws config.
       expect(out).toContain("AWS KMS key alias/miljo/acme-web-2 in eu-west-1 (about $1/month)");
       expect(out).toContain("$ aws kms create-key --region eu-west-1 --description 'miljo: shared env for acme-web'");
-      expect(out).toContain("could not create the key");
-      expect(out).toContain("AccessDeniedException");
-      expect(process.exitCode).toBe(1);
       expect(fake.calls().filter((c) => c.includes("create-alias"))).toEqual([]);
       expect(existsSync(join(dir, "miljo.json"))).toBe(false);
       expect(existsSync(join(dir, ".env.dev"))).toBe(false);

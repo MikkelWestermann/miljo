@@ -1,8 +1,8 @@
 /**
- * Minimal dotenv parser/serializer that keeps the original lines, so miljo can
- * edit a .env file in place without losing comments, grouping or order.
- * Supports `export` prefixes, comments, single/double/backtick quotes,
- * multi-line quoted values and escapes inside double quotes. No expansion.
+ * Minimal dotenv parser that keeps the original lines, so miljo can edit a
+ * .env file in place without losing comments, grouping or order. Supports
+ * `export` prefixes, comments, single/double/backtick quotes, multi-line
+ * quoted values and escapes inside double quotes. No expansion.
  */
 
 export type Entry =
@@ -10,18 +10,12 @@ export type Entry =
   | { kind: "text"; raw: string };
 
 const ASSIGN = /^\s*(?:export\s+)?([\w.-]+)\s*=\s*(.*)$/;
+const QUOTED: Record<string, RegExp> = {
+  '"': /^"((?:\\[^]|[^"\\])*)"/,
+  "'": /^'([^']*)'/,
+  "`": /^`([^`]*)`/,
+};
 const ESCAPES: Record<string, string> = { n: "\n", r: "\r", t: "\t" };
-
-function closingQuote(s: string, quote: string): number {
-  for (let i = 0; i < s.length; i++) {
-    if (quote === '"' && s[i] === "\\") i++;
-    else if (s[i] === quote) return i;
-  }
-  return -1;
-}
-
-/** Unquoted values end at a `#` that starts the value or follows whitespace. */
-const unquoted = (rest: string) => rest.replace(/(^|\s)#.*$/, "").trim();
 
 export function parseEntries(source: string): Entry[] {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
@@ -34,32 +28,18 @@ export function parseEntries(source: string): Entry[] {
       entries.push({ kind: "text", raw: line });
       continue;
     }
-    const name = m[1]!;
-    const rest = m[2]!;
-    const quote = rest[0];
-    if (quote !== '"' && quote !== "'" && quote !== "`") {
-      entries.push({ kind: "var", name, value: unquoted(rest), raw: line });
+    const [, name, rest] = m as unknown as [string, string, string];
+    // A quoted value may run over several lines. Without a closing quote it's read as a plain value.
+    const quoted = QUOTED[rest[0] ?? ""]?.exec([rest, ...lines.slice(i + 1)].join("\n"));
+    if (!quoted) {
+      // Unquoted values end at a `#` that starts the value or follows whitespace.
+      entries.push({ kind: "var", name, value: rest.replace(/(^|\s)#.*$/, "").trim(), raw: line });
       continue;
     }
-    let body = rest.slice(1);
-    let raw = line;
-    let end = i;
-    let close = closingQuote(body, quote);
-    while (close < 0 && end + 1 < lines.length) {
-      end++;
-      body += `\n${lines[end]}`;
-      raw += `\n${lines[end]}`;
-      close = closingQuote(body, quote);
-    }
-    if (close < 0) {
-      // Unterminated quote: treat the line as a plain value rather than swallowing the file.
-      entries.push({ kind: "var", name, value: unquoted(rest), raw: line });
-      continue;
-    }
-    i = end;
-    let value = body.slice(0, close);
-    if (quote === '"') value = value.replace(/\\([nrt"\\])/g, (_, c: string) => ESCAPES[c] ?? c);
-    entries.push({ kind: "var", name, value, raw });
+    const lineCount = quoted[0].split("\n").length;
+    const value = rest[0] === '"' ? quoted[1]!.replace(/\\([nrt"\\])/g, (_, c: string) => ESCAPES[c] ?? c) : quoted[1]!;
+    entries.push({ kind: "var", name, value, raw: lines.slice(i, i + lineCount).join("\n") });
+    i += lineCount - 1;
   }
   return entries;
 }
@@ -74,16 +54,4 @@ export function parseDotenv(source: string): Record<string, string> {
 export function formatValue(value: string): string {
   if (/^[\w./:@+,=%-]*$/.test(value)) return value;
   return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r")}"`;
-}
-
-export function serializeDotenv(values: Record<string, string>): string {
-  return Object.entries(values)
-    .map(([name, value]) => `${name}=${formatValue(value)}\n`)
-    .join("");
-}
-
-export function serializeShell(values: Record<string, string>): string {
-  return Object.entries(values)
-    .map(([name, value]) => `export ${name}='${value.replace(/'/g, `'\\''`)}'\n`)
-    .join("");
 }
