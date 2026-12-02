@@ -1,11 +1,17 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { EnvFile } from "./envfile";
 import { MiljoError } from "./errors";
-import { display } from "./ui";
+
+/*
+ * miljo needs no config: each env file's #miljo header says which key it's
+ * encrypted with. miljo.json is optional, for things that can't or shouldn't
+ * live in a committed env file (custom commands, endpoints) and for defaults.
+ * Every setting can also be given per command, as a flag or variable.
+ */
 
 export const CONFIG_FILE = "miljo.json";
-/** Valid environment names (also used in file names). */
-export const ENVIRONMENT_RE = /^[\w-][\w.-]*$/;
+export const DEFAULT_FILE = ".env.dev";
 /** Valid project names. */
 export const PROJECT_RE = /^[\w.@/-]+$/;
 
@@ -34,69 +40,75 @@ export type AzureKms = {
   /** Default: `az account get-access-token --resource https://vault.azure.net --query accessToken -o tsv`. */
   tokenCommand?: string;
 };
+export type OnePasswordKms = {
+  provider: "1password";
+  /** Secret reference, e.g. op://Engineering/miljo acme-web/password. miljo runs `op read` on it. */
+  key: string;
+};
 export type CommandKms = {
   provider: "command";
-  /** Prints a master secret (e.g. `op read op://dev/miljo/key`). The data key is wrapped locally with it. */
+  /** Prints a master secret. The data key is wrapped locally with it. */
   keyCommand?: string;
   /** Reads a base64 data key on stdin, prints the wrapped key. */
   wrapCommand?: string;
   /** Reads the wrapped key on stdin, prints the base64 data key. */
   unwrapCommand?: string;
 };
-export type KmsConfig = AwsKms | GcpKms | AzureKms | CommandKms;
+export type KmsConfig = AwsKms | GcpKms | AzureKms | OnePasswordKms | CommandKms;
 
-export interface EnvironmentConfig {
-  /** Key for this environment. Defaults to the top-level `kms`. */
-  kms?: KmsConfig;
-  /** Env file, relative to miljo.json. Defaults to `.env.<name>`. */
-  file?: string;
-  /** Personal, git-ignored plaintext file (e.g. ".env.local") whose values override the shared ones on your machine. Opt-in. */
-  localOverrides?: string;
-}
-
-/** miljo.json */
+/** miljo.json. Everything is optional. */
 export interface ConfigFile {
-  project: string;
-  /** Default key for every environment that doesn't set its own. */
+  /** Project name for new env files (default: package.json name, then the directory name). */
+  project?: string;
+  /** Env file used when no -f / $MILJO_FILE is given (default: .env.dev). */
+  file?: string;
+  /** Key for new env files, plus settings (profile, endpoint, commands) used with that provider. */
   kms?: KmsConfig;
-  /** Environment used when no -e/-f/MILJO_ENV is given. Defaults to "dev". */
-  defaultEnvironment?: string;
-  environments?: Record<string, EnvironmentConfig>;
-  /** Relay used by `mlj pair` to hand data keys to other machines. Defaults to miljo's public relay. */
+  /** Personal, git-ignored plaintext file whose values override the shared ones on your machine. */
+  local?: string;
+  /** Relay for handing keys to other machines. */
   relay?: string;
 }
 
-export interface Config {
-  path: string;
-  raw: ConfigFile;
-  defaultEnvironment: string;
-  /** Declared environments, default first. */
-  environments: string[];
+export interface Options {
+  config?: string;
+  file?: string;
+  provider?: string;
+  key?: string;
+  project?: string;
+  local?: string;
+  relay?: string;
 }
 
-/** Everything a command needs to know about the selected project + environment. */
+/** Everything a command needs to know about the selected env file. */
 export interface Context {
-  project: string;
-  environment: string;
-  kms: KmsConfig;
-  /** Absolute path of the environment's .env file. */
+  /** Absolute path of the env file. */
   file: string;
-  /** Absolute path of the personal overrides file, if configured. */
-  localOverrides?: string;
-  /** "relay" from miljo.json, for pairing. */
+  /** Project and name the values are bound to: from the file's header, or chosen for a new file. */
+  project: string;
+  name: string;
+  /** Key for a new file, and settings used with the file's own key when the provider matches. */
+  kms?: KmsConfig;
+  /** Absolute path of the personal overrides file, if any. */
+  local?: string;
   relay?: string;
+  /** miljo.json's directory, or the cwd. Default paths resolve against it. */
+  root: string;
+  /** Path of miljo.json, if there is one. */
+  configPath?: string;
 }
 
-/** Load and validate miljo.json: the given path, or the nearest one from the cwd upwards. */
-export function loadConfig(path?: string): Config {
+/** The nearest miljo.json from the cwd upwards (or the given path), if any. */
+export function loadConfig(path?: string): { path: string; raw: ConfigFile } | undefined {
+  if (path && !existsSync(path)) throw new MiljoError(`${path} does not exist`);
   if (!path) {
-    for (let dir = process.cwd(); !path; dir = dirname(dir)) {
-      if (existsSync(join(dir, CONFIG_FILE))) path = join(dir, CONFIG_FILE);
-      else if (dirname(dir) === dir) break;
+    for (let dir = process.cwd(); ; dir = dirname(dir)) {
+      if (existsSync(join(dir, CONFIG_FILE))) {
+        path = join(dir, CONFIG_FILE);
+        break;
+      }
+      if (dirname(dir) === dir) return undefined;
     }
-  }
-  if (!path || !existsSync(path)) {
-    throw new MiljoError(`no ${CONFIG_FILE} found in ${process.cwd()} or any parent directory`, "run `mlj init` to create one");
   }
   let raw: ConfigFile;
   try {
@@ -104,73 +116,96 @@ export function loadConfig(path?: string): Config {
   } catch (err) {
     throw new MiljoError(`could not parse ${path}: ${(err as Error).message}`);
   }
-  if (typeof raw.project !== "string" || !PROJECT_RE.test(raw.project)) {
-    throw new MiljoError(`${CONFIG_FILE}: "project" must be a name like "acme-web"`);
+  if (!raw || typeof raw !== "object") throw new MiljoError(`${path} must be a JSON object`);
+  for (const field of ["project", "file", "local", "relay"] as const) {
+    if (raw[field] !== undefined && typeof raw[field] !== "string") throw new MiljoError(`${CONFIG_FILE}: "${field}" must be a string`);
   }
-  if (raw.kms) validateKms(raw.kms, "kms");
-  if (raw.relay !== undefined && typeof raw.relay !== "string") throw new MiljoError(`${CONFIG_FILE}: "relay" must be a URL`);
-  const defaultEnvironment = raw.defaultEnvironment ?? "dev";
-  const environments = [...new Set([defaultEnvironment, ...Object.keys(raw.environments ?? {})])];
-  for (const name of environments) {
-    if (!ENVIRONMENT_RE.test(name)) throw new MiljoError(`invalid environment name "${name}"`);
-    const kms = raw.environments?.[name]?.kms;
-    if (kms) validateKms(kms, `environments.${name}.kms`);
-  }
-  return { path: resolve(path), raw, defaultEnvironment, environments };
+  if (raw.project !== undefined && !PROJECT_RE.test(raw.project)) throw new MiljoError(`${CONFIG_FILE}: "project" must be a name like "acme-web"`);
+  if (raw.kms !== undefined) validateKms(raw.kms, "kms");
+  return { path: resolve(path), raw };
 }
 
-export function resolveContext(config: Config, environment: string): Context {
-  if (!config.environments.includes(environment)) {
-    // Refuse instead of silently falling back to the default key: a typo or a
-    // new "prod" must not end up encrypted with a key the whole team can use.
-    throw new MiljoError(
-      `unknown environment "${environment}" (${CONFIG_FILE} has: ${config.environments.join(", ")})`,
-      `add it with \`mlj envs add ${environment}\`, using --key to give it its own key`,
-    );
-  }
-  const env = config.raw.environments?.[environment] ?? {};
-  const kms = env.kms ?? config.raw.kms;
-  if (!kms) throw new MiljoError(`${CONFIG_FILE}: no "kms" for environment "${environment}" and no top-level "kms"`);
-  const root = dirname(config.path);
-  return {
-    project: config.raw.project,
-    environment,
-    kms,
-    file: resolve(root, env.file ?? `.env.${environment}`),
-    localOverrides: env.localOverrides && resolve(root, env.localOverrides),
-    relay: config.raw.relay,
-  };
+/** A key given with --provider/--key. For "command", --key is the key command. */
+export function kmsFromFlags(opts: Options): KmsConfig | undefined {
+  if (!opts.provider && !opts.key) return undefined;
+  if (!opts.provider || !opts.key) throw new MiljoError("--provider and --key go together");
+  const kms = opts.provider === "command" ? { provider: "command", keyCommand: opts.key } : { provider: opts.provider, key: opts.key };
+  validateKms(kms, "--provider");
+  return kms;
 }
 
-/** Pick the environment from `-f <file>`, `-e <name>`, $MILJO_ENV or the default, in that order. */
-export function selectContext(opts: { config?: string; env?: string; file?: string }): Context {
-  if (opts.file && opts.env) throw new MiljoError("use either -e <environment> or -f <file>, not both");
+/** A custom command key from $MILJO_KEY_COMMAND, or $MILJO_WRAP_COMMAND + $MILJO_UNWRAP_COMMAND. */
+function kmsFromEnv(): KmsConfig | undefined {
+  const { MILJO_KEY_COMMAND: keyCommand, MILJO_WRAP_COMMAND: wrapCommand, MILJO_UNWRAP_COMMAND: unwrapCommand } = process.env;
+  if (keyCommand) return { provider: "command", keyCommand };
+  if (wrapCommand || unwrapCommand) {
+    const kms = { provider: "command", wrapCommand, unwrapCommand };
+    validateKms(kms, "$MILJO_WRAP_COMMAND/$MILJO_UNWRAP_COMMAND");
+    return kms;
+  }
+  return undefined;
+}
+
+/** The label values are bound to, from the file name: .env.dev → dev, .env → env. */
+export function nameFor(file: string): string {
+  const base = basename(file);
+  return (base.startsWith(".env.") ? base.slice(5) : base.replace(/^\./, "")) || "env";
+}
+
+/** Project name for a new file: package.json's name, else the directory name. */
+export function detectProject(dir: string): string {
+  try {
+    const name = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).name;
+    if (typeof name === "string" && name) return name.replace(/^@/, "").replace(/\//g, "-");
+  } catch {}
+  return basename(dir).replace(/[^\w.@/-]/g, "-") || "app";
+}
+
+/**
+ * Pick the env file and settings: flags first, then $MILJO_* variables, then
+ * miljo.json, then defaults. An existing file's header decides project and name.
+ */
+export function selectFile(opts: Options): Context {
   const config = loadConfig(opts.config);
-  if (!opts.file) return resolveContext(config, opts.env || process.env.MILJO_ENV || config.defaultEnvironment);
+  const root = config ? dirname(config.path) : process.cwd();
+  const fromRoot = (p?: string) => p && resolve(root, p);
+  const fromCwd = (p?: string) => p && resolve(p);
 
-  const path = resolve(opts.file);
-  const ctx = config.environments.map((name) => resolveContext(config, name)).find((c) => c.file === path);
-  if (ctx) return ctx;
-  const guess = /^\.env\.([\w.-]+)$/.exec(basename(path))?.[1];
-  throw new MiljoError(
-    `${display(path)} is not an environment in ${CONFIG_FILE}`,
-    `add it with \`mlj envs add ${guess ?? `<name> -f ${display(path)}`}\``,
-  );
+  const file = fromCwd(opts.file || process.env.MILJO_FILE) || fromRoot(config?.raw.file) || resolve(root, DEFAULT_FILE);
+  const kms = kmsFromFlags(opts) ?? kmsFromEnv() ?? config?.raw.kms;
+  const meta = existsSync(file) ? EnvFile.parse(readFileSync(file, "utf8"), file).meta : undefined;
+  const project = meta?.project ?? opts.project ?? process.env.MILJO_PROJECT ?? config?.raw.project ?? detectProject(root);
+  if (!PROJECT_RE.test(project)) throw new MiljoError(`invalid project name "${project}"`);
+  return {
+    file,
+    project,
+    name: meta?.name ?? nameFor(file),
+    kms,
+    local: fromCwd(opts.local || process.env.MILJO_LOCAL) || fromRoot(config?.raw.local),
+    relay: opts.relay || process.env.MILJO_RELAY || config?.raw.relay,
+    root,
+    configPath: config?.path,
+  };
 }
 
 export function validateKms(kms: unknown, where: string): asserts kms is KmsConfig {
   if (!kms || typeof kms !== "object") throw new MiljoError(`${CONFIG_FILE}: "${where}" must be an object`);
   const k = kms as Record<string, unknown>;
   for (const [field, value] of Object.entries(k)) {
-    if (typeof value !== "string") throw new MiljoError(`${CONFIG_FILE}: "${where}.${field}" must be a string`);
+    if (value !== undefined && typeof value !== "string") throw new MiljoError(`"${where}.${field}" must be a string`);
   }
   if (k.provider === "aws" || k.provider === "gcp" || k.provider === "azure") {
-    if (!k.key) throw new MiljoError(`${CONFIG_FILE}: "${where}.key" is required for provider "${k.provider}"`);
+    if (!k.key) throw new MiljoError(`"${where}.key" is required for provider "${k.provider}"`);
+  } else if (k.provider === "1password") {
+    if (typeof k.key !== "string" || !ONE_PASSWORD_REF.test(k.key)) throw new MiljoError(`"${where}.key" must be a 1Password reference like op://<vault>/<item>/<field>`);
   } else if (k.provider === "command") {
     if (Boolean(k.keyCommand) === Boolean(k.wrapCommand && k.unwrapCommand)) {
-      throw new MiljoError(`${CONFIG_FILE}: provider "command" needs either "keyCommand" or both "wrapCommand" and "unwrapCommand" in "${where}"`);
+      throw new MiljoError(`provider "command" needs either "keyCommand" or both "wrapCommand" and "unwrapCommand" (${where})`);
     }
   } else {
-    throw new MiljoError(`${CONFIG_FILE}: unknown provider ${JSON.stringify(k.provider)} in "${where}" (expected aws, gcp, azure or command)`);
+    throw new MiljoError(`unknown provider ${JSON.stringify(k.provider)} in "${where}" (expected aws, gcp, azure, 1password or command)`);
   }
 }
+
+/** op://vault/item/field (or with a section): no control characters, passed to `op read` as one argument. */
+export const ONE_PASSWORD_REF = /^op:\/\/[^/\x00-\x1f]+\/[^/\x00-\x1f]+(\/[^/\x00-\x1f]+){1,2}$/;

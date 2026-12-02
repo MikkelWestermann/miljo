@@ -1,11 +1,11 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { CONFIG_FILE, ENVIRONMENT_RE, loadConfig, PROJECT_RE, resolveContext, type ConfigFile, type KmsConfig } from "./config";
+import { CONFIG_FILE, DEFAULT_FILE, nameFor, ONE_PASSWORD_REF, PROJECT_RE, type ConfigFile, type Context, type KmsConfig } from "./config";
 import { detect, scriptCandidates, type Detection } from "./detect";
 import { parseEntries } from "./dotenv";
 import { EnvFile, isEncrypted } from "./envfile";
 import { MiljoError } from "./errors";
-import { accessHint, createKey, deriveNewKey, describeNewKey, keyCommands, slug, type NewKey } from "./keys";
+import { accessHint, createKey, describeNewKey, keyCommands, slug, type NewKey } from "./keys";
 import { describeKms } from "./providers";
 import { capture, formatArgv, gitIgnored } from "./shell";
 import { dim, style, type Asker, type Out } from "./ui";
@@ -21,7 +21,6 @@ type KeyChoice = { kms: KmsConfig; newKey?: never } | { newKey: NewKey; kms?: ne
 /** Everything the wizard decided, before anything is written. */
 type Plan = KeyChoice & {
   project: string;
-  environment: string;
   envFile: string;
   /** File whose values are imported into envFile. */
   source?: string;
@@ -39,8 +38,9 @@ type Plan = KeyChoice & {
  * .env.local is only trimmed after the shared file is encrypted and verified.
  */
 export async function runWizard(cwd: string, ask: Asker, out: Out = (t) => process.stderr.write(t)): Promise<void> {
-  if (existsSync(join(cwd, CONFIG_FILE))) throw new MiljoError(`${CONFIG_FILE} already exists`, "add environments with `mlj envs add <name>`");
   const d = detect(cwd);
+  const done = d.envFiles.find((f) => f.encrypted);
+  if (done) throw new MiljoError(`${done.file} is already encrypted with miljo`, "add values with `mlj set NAME`, or start another file with `mlj set NAME -f <file>`");
 
   const found = (b: boolean, name: string) => (b ? style("32", name) : dim(name));
   out(`\n${bold("miljo setup")}  ${dim("share your dev env through git, encrypted with your own KMS")}\n\n`);
@@ -54,21 +54,20 @@ export async function runWizard(cwd: string, ask: Asker, out: Out = (t) => proce
   });
   const key = await askKey(d, ask, project, out);
 
-  let environment: string;
+  let envFile: string;
   for (;;) {
-    environment = await ask.text("Name of the shared environment", {
-      default: "dev",
-      hint: "It's stored as .env.<name>, encrypted, and committed to git.",
-      validate: (v) => (ENVIRONMENT_RE.test(v) ? undefined : "use letters, numbers, . _ -"),
+    envFile = await ask.text("Encrypted env file", {
+      default: DEFAULT_FILE,
+      hint: "It's encrypted and committed to git. Variable names stay readable.",
+      validate: (v) => (/^\.env[\w.-]*$/.test(v) && v !== ".env.example" ? undefined : "a name like .env.dev"),
     });
-    if (!d.framework?.autoloads.includes(`.env.${environment}`)) break;
+    if (!d.framework?.autoloads.includes(envFile)) break;
     out(
-      `  ${style("33", "!")} ${d.framework.name} loads .env.${environment} by itself. Through mlj that's fine, but anything started\n` +
-        `    without mlj would see encrypted:… strings. A name like "dev" avoids that.\n`,
+      `  ${style("33", "!")} ${d.framework.name} loads ${envFile} by itself. Through mlj that's fine, but anything started\n` +
+        `    without mlj would see encrypted:… strings. A name like ${DEFAULT_FILE} avoids that.\n`,
     );
-    if (await ask.confirm(`Use .env.${environment} anyway?`, false)) break;
+    if (await ask.confirm(`Use ${envFile} anyway?`, false)) break;
   }
-  const envFile = `.env.${environment}`;
 
   const candidates = d.envFiles.filter((f) => !f.encrypted && !f.template && f.file !== envFile && f.count > 0);
   const source = candidates.length
@@ -118,27 +117,39 @@ export async function runWizard(cwd: string, ask: Asker, out: Out = (t) => proce
   if (d.git && gitIgnored(join(cwd, envFile))) gitignore.push(`!${envFile}`);
   if (d.git && localFile && gitIgnored(join(cwd, localFile)) === false) gitignore.push(localFile);
 
-  const plan: Plan = { ...key, project, environment, envFile, source, shared, localFile, personal, gitignore, scripts };
+  const plan: Plan = { ...key, project, envFile, source, shared, localFile, personal, gitignore, scripts };
   printPlan(plan, d, out);
   if (!(await ask.confirm("Apply these changes?", true))) return out(`${dim("Nothing was changed.")}\n`);
   await apply(plan, d, out);
 }
 
+/** miljo.json is only written for what can't live in the env file: a custom command, the overrides file, a non-default file name. */
+function configFor(p: Plan, kms?: KmsConfig): ConfigFile | undefined {
+  const config: ConfigFile = {
+    ...(p.envFile !== DEFAULT_FILE ? { file: p.envFile } : {}),
+    ...(kms?.provider === "command" ? { kms } : {}),
+    ...(p.localFile ? { local: p.localFile } : {}),
+  };
+  return Object.keys(config).length ? config : undefined;
+}
+
 function printPlan(p: Plan, d: Detection, out: Out) {
   const rows: [string, string][] = [];
   if (p.newKey) rows.push(["new key", describeNewKey(p.newKey)]);
-  rows.push([CONFIG_FILE, `project ${p.project}, ${p.newKey ? "using the new key" : `key ${describeKms(p.kms)}`}`]);
+  const config = configFor(p, p.kms);
+  if (config) rows.push([CONFIG_FILE, Object.keys(config).join(", ")]);
   const sharedNames = Object.keys(p.shared);
   const existing = d.envFiles.find((f) => f.file === p.envFile && !f.encrypted && f.count > 0);
   const actions = [
     ...(existing ? [`encrypt its ${existing.count} values in place`] : []),
     ...(sharedNames.length ? [`encrypt ${sharedNames.length} from ${p.source}: ${list(sharedNames)}`] : []),
   ];
-  rows.push([p.envFile, actions.join("; ") || "create it (empty), ready for `mlj set`"]);
+  const key = p.newKey ? "the new key" : describeKms(p.kms);
+  rows.push([p.envFile, `${actions.join("; ") || "create it (empty), ready for `mlj set`"}, with ${key}`]);
   if (p.localFile && p.source === p.localFile) {
     rows.push([p.localFile, p.personal.length ? `keep only your ${list(p.personal)}; the rest now live in ${p.envFile}` : `empty it: everything now lives in ${p.envFile}`]);
   } else if (p.localFile) {
-    rows.push([p.localFile, `your overrides for ${p.environment} (not committed)`]);
+    rows.push([p.localFile, `your overrides for ${p.envFile} (not committed)`]);
   }
   if (p.gitignore.length) rows.push([".gitignore", `add ${p.gitignore.join(", ")}`]);
   for (const s of p.scripts) rows.push(["package.json", `"${s.name}": ${s.to}`]);
@@ -157,14 +168,11 @@ function printPlan(p: Plan, d: Detection, out: Out) {
 async function apply(p: Plan, d: Detection, out: Out) {
   const kms = p.kms ?? (await createKey(p.newKey));
   if (p.newKey) out(ok("created the key"));
-  const config: ConfigFile = {
-    project: p.project,
-    kms,
-    defaultEnvironment: p.environment !== "dev" ? p.environment : undefined,
-    environments: p.localFile ? { [p.environment]: { localOverrides: p.localFile } } : undefined,
-  };
-  writeFileSync(join(d.cwd, CONFIG_FILE), `${JSON.stringify(config, null, 2)}\n`);
-  out(ok(`wrote ${CONFIG_FILE}`));
+  const config = configFor(p, kms);
+  if (config) {
+    writeFileSync(join(d.cwd, CONFIG_FILE), `${JSON.stringify(config, null, 2)}\n`);
+    out(ok(`wrote ${CONFIG_FILE}`));
+  }
 
   if (p.gitignore.length) {
     const path = join(d.cwd, ".gitignore");
@@ -175,7 +183,14 @@ async function apply(p: Plan, d: Detection, out: Out) {
   }
 
   // Encrypt and prove the key round-trips before touching anyone's plaintext.
-  const ctx = resolveContext(loadConfig(join(d.cwd, CONFIG_FILE)), p.environment);
+  const ctx: Context = {
+    file: join(d.cwd, p.envFile),
+    project: p.project,
+    name: nameFor(p.envFile),
+    kms,
+    local: p.localFile && join(d.cwd, p.localFile),
+    root: d.cwd,
+  };
   const file = readEnvFile(ctx) ?? new EnvFile();
   try {
     const key = await dataKey(ctx, file);
@@ -186,7 +201,7 @@ async function apply(p: Plan, d: Detection, out: Out) {
     if (!(err instanceof MiljoError)) throw err;
     throw new MiljoError(
       `could not use the key: ${err.message}`,
-      `${CONFIG_FILE} is saved and your env files are untouched. Once you have access, run \`${p.source ? `mlj import ${p.source}` : "mlj set NAME"}\``,
+      `your env files are untouched. Once you have access, run \`mlj init\` again${p.newKey ? ` and choose the key that was just created (${describeKms(kms)})` : ""}`,
     );
   }
   writeEnvFile(ctx, file);
@@ -218,7 +233,7 @@ async function apply(p: Plan, d: Detection, out: Out) {
 
   // What to do next.
   const pm = d.packageManager;
-  const changed = [CONFIG_FILE, p.envFile, ...(p.gitignore.length ? [".gitignore"] : []), ...(p.scripts.length ? ["package.json"] : [])];
+  const changed = [p.envFile, ...(config ? [CONFIG_FILE] : []), ...(p.gitignore.length ? [".gitignore"] : []), ...(p.scripts.length ? ["package.json"] : [])];
   const runDev = !p.scripts.some((s) => s.name === "dev") ? "mlj <your dev command>" : pm === "npm" || pm === "bun" ? `${pm} run dev` : `${pm} dev`;
   out(`\n${bold("Next")}\n`);
   if (d.packageJson && !d.packageJson.hasMiljo) out(`  ${pm === "npm" ? "npm i -D" : pm === "bun" ? "bun add -d" : `${pm} add -D`} mlj-cli\n`);
@@ -229,11 +244,7 @@ async function apply(p: Plan, d: Detection, out: Out) {
 
   const daily: [string, string][] = [["mlj set NAME", `add or change a shared value in ${p.envFile}`]];
   if (p.localFile) daily.push([p.localFile, "your own overrides; mlj shows which ones it applied"]);
-  daily.push(
-    deriveNewKey(kms, p.project, "prod")
-      ? ["mlj envs add prod --new-key", "another environment with its own key, so you choose who can read it"]
-      : ["mlj envs add staging", "another environment, optionally with its own key (--provider/--key)"],
-  );
+  daily.push(["mlj set NAME -f .env.staging", "another file: same key, or its own with --provider/--key"]);
   const width = Math.max(...daily.map(([c]) => c.length)) + 2;
   out(`\n${bold("Day to day")}\n`);
   for (const [command, what] of daily) out(`  ${command.padEnd(width)}${dim(what)}\n`);
@@ -294,9 +305,9 @@ async function askKey(d: Detection, ask: Asker, project: string, out: Out): Prom
     const ref = await ask.text("1Password secret reference", {
       default: `op://Engineering/miljo ${project}/password`,
       hint: hint ?? "A password item in a vault the team shares. Everyone with access to it can decrypt.",
-      validate: (v) => (v.startsWith("op://") ? undefined : "expected op://<vault>/<item>/<field>"),
+      validate: (v) => (ONE_PASSWORD_REF.test(v) ? undefined : "expected op://<vault>/<item>/<field>"),
     });
-    return { kms: { provider: "command", keyCommand: `op read "${ref}"` } };
+    return { kms: { provider: "1password", key: ref } };
   }
   const format = KEY_FORMATS[provider];
   const key = await ask.text(format.question, { hint, validate: (v) => (format.pattern.test(v) ? undefined : `expected ${format.example}`) });

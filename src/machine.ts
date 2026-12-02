@@ -8,12 +8,12 @@ import { keyId } from "./crypto";
  * Data keys this machine received with `mlj pair`, stored per OS user (not per
  * checkout), so every clone and worktree of the project on this machine can
  * use them. Plain files readable only by this user: anything running as this
- * user can read the environments that were paired, which is the point.
+ * user can read the env files that were paired, which is the point.
  */
 
 export interface StoredKey {
   project: string;
-  environment: string;
+  name: string;
   keyId: string;
   /** base64 data key */
   key: string;
@@ -25,7 +25,9 @@ export interface StoredKey {
 /** A pairing waiting for `mlj grant` on another machine. */
 export interface Pending {
   project: string;
-  environment: string;
+  name: string;
+  /** The env file, relative to the project root, so `mlj grant` opens the same one. */
+  file: string;
   keyId: string;
   machine: string;
   relay: string;
@@ -63,21 +65,21 @@ function readJson<T>(path: string): T | undefined {
   }
 }
 
-const keyFile = (project: string, environment: string, id: string) =>
-  join(dir("keys"), `${createHash("sha256").update(JSON.stringify([project, environment, id])).digest("hex").slice(0, 24)}.json`);
+const keyFile = (project: string, name: string, id: string) =>
+  join(dir("keys"), `${createHash("sha256").update(JSON.stringify([project, name, id])).digest("hex").slice(0, 24)}.json`);
 
-/** The stored data key for this project/environment whose fingerprint is `id`, if this machine was paired for it. */
-export function storedKey(project: string, environment: string, id: string): Buffer | undefined {
-  const path = keyFile(project, environment, id);
+/** The stored data key for this project/name whose fingerprint is `id`, if this machine was paired for it. */
+export function storedKey(project: string, name: string, id: string): Buffer | undefined {
+  const path = keyFile(project, name, id);
   if (!existsSync(path)) return undefined;
   const stored = readJson<StoredKey>(path);
-  if (!stored || stored.project !== project || stored.environment !== environment || stored.keyId !== id) return undefined;
+  if (!stored || stored.project !== project || stored.name !== name || stored.keyId !== id) return undefined;
   const key = Buffer.from(stored.key, "base64");
   return key.length === 32 && keyId(key) === id ? key : undefined;
 }
 
 export function storeKey(entry: StoredKey): void {
-  writePrivate(keyFile(entry.project, entry.environment, entry.keyId), entry);
+  writePrivate(keyFile(entry.project, entry.name, entry.keyId), entry);
 }
 
 export function storedKeys(): StoredKey[] {
@@ -89,15 +91,15 @@ export function storedKeys(): StoredKey[] {
     .filter((k): k is StoredKey => !!k);
 }
 
-/** Forget every stored key for this project/environment. Returns how many were removed. */
-export function forgetKeys(project: string, environment: string): number {
+/** Forget every stored key for this project/name. Returns how many were removed. */
+export function forgetKeys(project: string, name: string): number {
   let removed = 0;
   for (const k of storedKeys()) {
-    if (k.project !== project || k.environment !== environment) continue;
-    rmSync(keyFile(k.project, k.environment, k.keyId), { force: true });
+    if (k.project !== project || k.name !== name) continue;
+    rmSync(keyFile(k.project, k.name, k.keyId), { force: true });
     removed++;
   }
-  for (const p of pendingPairings(project, environment)) dropPending(p);
+  for (const p of pendingPairings(project, name)) dropPending(p);
   return removed;
 }
 
@@ -109,8 +111,8 @@ export function dropPending(p: Pending): void {
   rmSync(join(machineDir(), "pending", `${p.mailbox}.json`), { force: true });
 }
 
-/** Unexpired pairings for this project/environment, newest first. Expired ones are deleted. */
-export function pendingPairings(project: string, environment: string): Pending[] {
+/** Unexpired pairings for this project/name, newest first. Expired ones are deleted. */
+export function pendingPairings(project: string, name: string): Pending[] {
   const path = join(machineDir(), "pending");
   if (!existsSync(path)) return [];
   const out: Pending[] = [];
@@ -121,7 +123,7 @@ export function pendingPairings(project: string, environment: string): Pending[]
       dropPending(p);
       continue;
     }
-    if (p.project === project && p.environment === environment) out.push(p);
+    if (p.project === project && p.name === name) out.push(p);
   }
   return out.sort((a, b) => b.expiresAt.localeCompare(a.expiresAt));
 }

@@ -97,9 +97,9 @@ export async function createKey(k: NewKey, log?: (command: string) => void): Pro
     }
     case "1password": {
       const item = JSON.parse(await run(keyCommands(k)[0]!, "sign in with `op signin`")) as { id: string; vault: { id: string } };
-      // The reference ends up in a shell command: use the vault's id if its name has unusual characters.
+      // Use the vault's id if its name has characters a reference can't hold.
       const vault = /^[\w .-]+$/.test(k.vault) ? k.vault : item.vault.id;
-      return { provider: "command", keyCommand: `op read "op://${vault}/${item.id}/password"` };
+      return { provider: "1password", key: `op://${vault}/${item.id}/password` };
     }
   }
 }
@@ -128,39 +128,13 @@ export function accessHint(kms: KmsConfig): string[] {
         dim("(vaults using access policies instead: az keyvault set-policy --key-permissions get wrapKey unwrapKey)"),
       ];
     }
-    case "command": {
-      const vault = onePasswordVault(kms.keyCommand);
-      return [vault ? `access to the "${vault}" vault in 1Password` : "whatever the key command needs to run"];
+    case "1password": {
+      const vault = onePasswordVault(kms.key);
+      return [vault ? `access to the "${vault}" vault in 1Password` : `access to ${kms.key} in 1Password`];
     }
+    case "command":
+      return ["whatever the key command needs to run"];
   }
 }
 
-const onePasswordVault = (keyCommand?: string) => /^op read "op:\/\/([^/"]+)\//.exec(keyCommand ?? "")?.[1];
-
-/** A dedicated key for one environment, created next to the project's key, or undefined if miljo can't create one. */
-export function deriveNewKey(kms: KmsConfig, project: string, environment: string): NewKey | undefined {
-  switch (kms.provider) {
-    case "aws": {
-      const { key, region: _, ...base } = kms;
-      const region = /^arn:aws[\w-]*:kms:([a-z0-9-]+):/.exec(key)?.[1] ?? kms.region;
-      if (!region) return undefined;
-      const alias = `alias/miljo/${slug(project, /[^\w/-]/g)}/${slug(environment, /[^\w-]/g)}`;
-      return { provider: "aws", region, alias, description: `miljo: ${project} ${environment} environment`, base };
-    }
-    case "gcp": {
-      const { key, ...base } = kms;
-      const m = /^projects\/([^/]+)\/locations\/([^/]+)\/keyRings\/([^/]+)\//.exec(key);
-      if (!m) return undefined;
-      return { provider: "gcp", project: m[1]!, location: m[2]!, keyRing: m[3]!, key: slug(`${project}-${environment}`, /[^\w-]/g).slice(0, 63), base };
-    }
-    case "azure": {
-      const { key, ...base } = kms;
-      const vault = /^https:\/\/([^.]+)\./.exec(key)?.[1];
-      return vault ? { provider: "azure", vault, name: slug(`miljo-${project}-${environment}`, /[^0-9a-zA-Z-]/g), base } : undefined;
-    }
-    case "command": {
-      const vault = onePasswordVault(kms.keyCommand);
-      return vault ? { provider: "1password", vault, title: `miljo ${project} ${environment}` } : undefined;
-    }
-  }
-}
+const onePasswordVault = (ref: string) => /^op:\/\/([^/]+)\//.exec(ref)?.[1];
