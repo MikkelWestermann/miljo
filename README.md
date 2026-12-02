@@ -42,7 +42,7 @@ Coding agents broke the old `.env` workflow in two ways.
 
 **Agents read everything in the repo.** A plaintext `.env` is one file read away from a model's context window, a log or a pasted snippet. With miljo the committed file holds only ciphertext. Values are decrypted into the process when it starts and never written to disk.
 
-**Agent machines don't need your cloud login.** On a VPS, a remote T3 Code server or an agent sandbox, run `mlj pair` and approve it from your laptop with `mlj grant`. The machine gets the dev environment's key and nothing else: no cloud credentials, no access to other environments, and every worktree on it just works (see [Other machines](#other-machines-mlj-pair)). Or, if the machine runs in your cloud, give its role decrypt on the dev key.
+**Agent machines don't need your cloud login.** On a VPS, a remote T3 Code server or an agent sandbox, just run your app. When the machine can't decrypt, miljo prints an `mlj grant` command; run it on your laptop to approve. The machine gets the dev environment's key and nothing else: no cloud credentials, no access to other environments, and every worktree on it just works (see [Other machines](#other-machines-mlj-pair)). Or, if the machine runs in your cloud, give its role decrypt on the dev key.
 
 miljo isn't a sandbox. An agent running commands as you, with your cloud login, can decrypt what you can (`mlj get NAME`), and personal values in `.env.local` stay plaintext. Scope what agents can reach through the credentials you give them.
 
@@ -225,23 +225,32 @@ In `mlj init` you pick the region, project or vault. `mlj envs add <name> --new-
 
 ## Other machines (`mlj pair`)
 
-A VPS, a remote dev server or an agent sandbox can run your app without any cloud credentials. You approve it once from a machine that already has access, and it receives the environment's data key, end-to-end encrypted, through a small relay:
+A VPS, a remote dev server or an agent sandbox can run your app without any cloud credentials. There's nothing to set up: run your app there as usual, and when miljo can't decrypt, it tells you what to run on a machine that can:
 
 ```sh
-# on the VPS (in a checkout of the project)
-$ mlj pair --name devbox
-[miljo] to give "devbox" access to acme-web/dev, run this within 10 minutes
-[miljo] in a checkout of acme-web on a machine that can already decrypt it:
+# on the VPS
+$ npm run dev
+miljo: this machine can't decrypt acme-web/dev yet
+  gcp access token: `gcloud auth print-access-token` exited with code 1
+
+To give "devbox" access to acme-web/dev, run this on a machine that can decrypt it,
+in a checkout of acme-web (valid for 10 more minutes):
 
   mlj grant mlj1_eyJyIjoiaHR0cHM6Ly9…
 
-# on your laptop (in a checkout of the project)
+waiting for it… (Ctrl+C is fine: running mlj here again picks it up later)
+```
+
+```sh
+# on your laptop
 $ mlj grant mlj1_eyJyIjoiaHR0cHM6Ly9…
 ? Give "devbox" access to acme-web/dev? Anything running there will be able to read its values (y/N) y
 [miljo] sent: "devbox" can now decrypt acme-web/dev (through relay…, end-to-end encrypted)
 ```
 
-In a terminal, `mlj pair` waits and finishes by itself. When an agent runs it, it prints the code and exits, and the next `mlj` command on the machine picks up the key. After that the machine decrypts locally: no KMS call, no relay, nothing to log in to.
+The VPS picks the key up and the app starts. When an agent runs the command instead, there's no terminal to wait in, so miljo prints the same instructions and exits; the agent shows you the `mlj grant` line, and its next run works. Running again before you grant shows the same code. `mlj pair` does the same thing ahead of time.
+
+miljo tries, in order: a key this machine already has, the KMS with whatever cloud login the machine has, and only then pairing. After pairing, the machine decrypts locally: no KMS call, no relay, nothing to log in to. In CI (`$CI` set) miljo never offers pairing.
 
 - **Per machine, not per checkout.** The key is stored for your OS user (`~/.local/share/miljo`, readable only by you), so every clone and worktree of the project on that machine uses it.
 - **One environment at a time.** Pairing for `dev` gives nothing for `staging` or `prod`.
@@ -274,7 +283,7 @@ The relay is a ~100-line Cloudflare Worker in [`relay/`](relay/). Deploy your ow
 | `mlj export [--format dotenv\|json\|shell]` | Print everything decrypted, e.g. `eval "$(mlj export --format shell)"`. |
 | `mlj shell` | Open `$SHELL` with the env loaded. |
 | `mlj rotate` | Generate a new data key and re-wrap it with the environment's configured KMS. |
-| `mlj pair [--name <machine>]` | On a machine without KMS access: print a code that lets a machine with access grant it this environment. See [Other machines](#other-machines-mlj-pair). |
+| `mlj pair [--name <machine>]` | Pair ahead of time. Usually unnecessary: any command that can’t decrypt offers pairing itself. See [Other machines](#other-machines-mlj-pair). |
 | `mlj grant <code> [--yes]` | On a machine with access: send the environment's data key to the machine that printed the code. |
 | `mlj unpair` | Delete this machine's stored key for the environment. |
 

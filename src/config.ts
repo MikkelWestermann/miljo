@@ -83,6 +83,8 @@ export interface Context {
   file: string;
   /** Absolute path of the personal overrides file, if configured. */
   localOverrides?: string;
+  /** "relay" from miljo.json, for pairing. */
+  relay?: string;
 }
 
 /** Load and validate miljo.json: the given path, or the nearest one from the cwd upwards. */
@@ -136,6 +138,7 @@ export function resolveContext(config: Config, environment: string): Context {
     kms,
     file: resolve(root, env.file ?? `.env.${environment}`),
     localOverrides: env.localOverrides && resolve(root, env.localOverrides),
+    relay: config.raw.relay,
   };
 }
 

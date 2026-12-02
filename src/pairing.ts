@@ -4,6 +4,7 @@ import { ENVIRONMENT_RE, PROJECT_RE } from "./config";
 import { open, seal } from "./crypto";
 import { MiljoError } from "./errors";
 import { dropPending, savePending, storeKey, type Pending } from "./machine";
+import { dim } from "./ui";
 
 /*
  * Pairing hands an environment's data key to another machine (a VPS, an agent
@@ -119,7 +120,7 @@ function grantKey(privateKey: Parameters<typeof createPrivateKey>[0], peerPublic
 
 /** Box side: a new pairing for this project/environment. Saves the private half locally. */
 export function startPairing(opts: { project: string; environment: string; keyId: string; relay: string; machine?: string }): { code: string; pending: Pending } {
-  const { publicKey, privateKey } = generateKeyPairSync("x25519");
+  const { privateKey } = generateKeyPairSync("x25519");
   const jwk = privateKey.export({ format: "jwk" }) as { d: string; x: string };
   const readToken = b64url(randomBytes(32));
   const pending: Pending = {
@@ -134,17 +135,42 @@ export function startPairing(opts: { project: string; environment: string; keyId
     expiresAt: new Date(Date.now() + PAIRING_TTL_MS).toISOString(),
   };
   savePending(pending);
-  const code = encodeCode({
-    relay: pending.relay,
-    mailbox: pending.mailbox,
-    publicKey: publicKey.export({ format: "jwk" }).x!,
-    machine: pending.machine,
-    project: pending.project,
-    environment: pending.environment,
-    keyId: pending.keyId,
-    expiresAt: pending.expiresAt,
+  return { code: pairingCode(pending), pending };
+}
+
+/** The code for a pairing this machine started (the public key is the private key's "x"). */
+export function pairingCode(p: Pending): string {
+  return encodeCode({
+    relay: p.relay,
+    mailbox: p.mailbox,
+    publicKey: p.privateKey.x,
+    machine: p.machine,
+    project: p.project,
+    environment: p.environment,
+    keyId: p.keyId,
+    expiresAt: p.expiresAt,
   });
-  return { code, pending };
+}
+
+/** Tell the user how to grant this machine access (on stderr, so a command's stdout stays clean). */
+export function printGrantInstructions(p: Pending, out: (text: string) => void = (t) => process.stderr.write(t)): void {
+  const minutes = Math.max(1, Math.round((Date.parse(p.expiresAt) - Date.now()) / 60_000));
+  out(`\nTo give "${p.machine}" access to ${p.project}/${p.environment}, run this on a machine that can decrypt it,\n`);
+  out(`in a checkout of ${p.project} ${dim(`(valid for ${minutes} more minute${minutes === 1 ? "" : "s"})`)}:\n\n`);
+  out(`  mlj grant ${pairingCode(p)}\n\n`);
+}
+
+/** Poll the relay until the grant arrives (returns the stored key) or the pairing expires. */
+export async function waitForGrant(p: Pending, verify: (key: Buffer) => void): Promise<Buffer> {
+  process.stderr.write(dim("waiting for it… (Ctrl+C is fine: running mlj here again picks it up later)\n"));
+  const interval = Number(process.env.MILJO_PAIR_POLL_MS) || 2000;
+  while (Date.parse(p.expiresAt) > Date.now()) {
+    const key = await collectGrant(p, verify);
+    if (key) return key;
+    await new Promise((r) => setTimeout(r, interval));
+  }
+  dropPending(p);
+  throw new MiljoError("the pairing code expired before it was granted", "run the command again for a new code");
 }
 
 /** Laptop side: seal the data key to the box and drop it in its mailbox. */

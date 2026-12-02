@@ -98,25 +98,23 @@ async function setup() {
 const grantCommand = (stdout: string) => /mlj grant (mlj1_\S+)/.exec(stdout)?.[1];
 
 describe("pairing", () => {
-  test("a machine without KMS access gets the env through pair + grant, then works offline in any checkout", async () => {
+  test("running the app on a machine without KMS access offers pairing, then just works", async () => {
     const { repo, laptop, box } = await setup();
 
-    const denied = await mlj(repo, PRINT, box.env);
-    expect(denied.code).toBe(1);
-    expect(denied.stderr).toContain("mlj pair -e dev");
+    // No `mlj pair`: the run itself prints the grant command (no terminal, so it exits instead of waiting).
+    const first = await mlj(repo, PRINT, box.env);
+    expect(first.code).toBe(1);
+    expect(first.stderr).toContain("can't decrypt demo/dev yet");
+    expect(first.stderr).toContain("waiting for access to demo/dev");
+    const code = grantCommand(first.stderr)!;
+    expect(decodeCode(code)).toMatchObject({ project: "demo", environment: "dev" });
 
-    const pair = await mlj(repo, ["pair", "--name", "devbox"], box.env);
-    expect(pair.code).toBe(0);
-    const code = grantCommand(pair.stdout)!;
-    expect(code).toBeDefined();
-    expect(decodeCode(code)).toMatchObject({ machine: "devbox", project: "demo", environment: "dev" });
-
-    // Before the grant, the box still can't run, and says it's waiting.
-    expect((await mlj(repo, PRINT, box.env)).stderr).toContain("pairing is still waiting");
+    // Running again before the grant shows the same code instead of starting over.
+    expect(grantCommand((await mlj(repo, PRINT, box.env)).stderr)).toBe(code);
 
     const grant = await mlj(repo, ["grant", code, "--yes"], laptop.env);
     expect(grant.code).toBe(0);
-    expect(grant.stderr).toContain(`"devbox" can now decrypt demo/dev`);
+    expect(grant.stderr).toContain("can now decrypt demo/dev");
 
     const run = await mlj(repo, PRINT, box.env);
     expect(run).toMatchObject({ code: 0, stdout: "postgres://dev|abc" });
@@ -127,13 +125,40 @@ describe("pairing", () => {
     cpSync(repo, worktree, { recursive: true });
     const before = relayCalls.length;
     expect(await mlj(worktree, PRINT, box.env)).toMatchObject({ code: 0, stdout: "postgres://dev|abc" });
-    expect(await mlj(worktree, ["envs", "--check"], box.env)).toMatchObject({ code: 0 });
     expect((await mlj(worktree, ["envs", "--check"], box.env)).stdout).toContain("yes (this machine is paired)");
     expect(relayCalls.length).toBe(before);
 
     // The box can also edit values: it has the data key, and editing doesn't need the KMS.
     expect((await mlj(repo, ["set", "API_KEY=changed"], box.env)).code).toBe(0);
     expect((await mlj(repo, ["get", "API_KEY"], laptop.env)).stdout).toBe("changed\n");
+  });
+
+  test("explicit mlj pair prints the grant command on stdout", async () => {
+    const { repo, laptop, box } = await setup();
+    const pair = await mlj(repo, ["pair", "--name", "devbox"], box.env);
+    expect(pair.code).toBe(0);
+    const code = grantCommand(pair.stdout)!;
+    expect(decodeCode(code).machine).toBe("devbox");
+    await mlj(repo, ["grant", code, "--yes"], laptop.env);
+    expect(await mlj(repo, PRINT, box.env)).toMatchObject({ code: 0, stdout: "postgres://dev|abc" });
+  });
+
+  test("no pairing offer from envs --check, in CI, or without a relay", async () => {
+    const { repo, box } = await setup();
+    const check = await mlj(repo, ["envs", "--check"], box.env);
+    expect(check.stdout).toContain("no:");
+    expect(check.stderr).not.toContain("mlj grant");
+    expect(readdirSync(box.home)).not.toContain("pending");
+
+    const ci = await mlj(repo, PRINT, { ...box.env, CI: "true" });
+    expect(ci.code).toBe(1);
+    expect(ci.stderr).not.toContain("mlj grant");
+    expect(ci.stderr).toContain("mlj pair -e dev");
+
+    writeFileSync(join(repo, "miljo.json"), JSON.stringify(config));
+    const noRelay = await mlj(repo, PRINT, box.env);
+    expect(noRelay.stderr).not.toContain("mlj grant");
+    expect(noRelay.stderr).toContain("needs a relay");
   });
 
   test("mlj rotate cuts a paired machine off", async () => {
@@ -143,9 +168,11 @@ describe("pairing", () => {
     expect((await mlj(repo, PRINT, box.env)).code).toBe(0);
 
     expect((await mlj(repo, ["rotate"], laptop.env)).code).toBe(0);
+    // The stored key no longer matches, so the box is offered a fresh pairing.
     const after = await mlj(repo, PRINT, box.env);
     expect(after.code).toBe(1);
-    expect(after.stderr).toContain("mlj pair");
+    expect(grantCommand(after.stderr)).toBeDefined();
+    expect(grantCommand(after.stderr)).not.toBe(code);
   });
 
   test("a key planted in the mailbox by someone who saw the code is rejected", async () => {
@@ -156,9 +183,12 @@ describe("pairing", () => {
     const run = await mlj(repo, PRINT, box.env);
     expect(run.code).toBe(1);
     expect(run.stderr).toContain("isn't the data key");
-    // The pairing is used up, and nothing was stored.
-    expect(readdirSync(join(box.home, "pending"))).toEqual([]);
+    // Nothing was stored, the planted pairing is used up, and the box offers a new one.
     expect(readdirSync(join(box.home, "keys"))).toEqual([]);
+    const fresh = grantCommand(run.stderr);
+    expect(fresh).toBeDefined();
+    expect(decodeCode(fresh!).mailbox).not.toBe(decodeCode(code).mailbox);
+    expect(readdirSync(join(box.home, "pending"))).toEqual([`${decodeCode(fresh!).mailbox}.json`]);
   });
 
   test("grant checks the code against this checkout and asks before sending", async () => {
