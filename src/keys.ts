@@ -1,7 +1,7 @@
 import type { AwsKms, AzureKms, GcpKms, KmsConfig } from "./config";
 import { MiljoError } from "./errors";
 import { capture, formatArgv } from "./shell";
-import { dim, warn, type Asker, type Out } from "./ui";
+import { dim, warn } from "./ui";
 
 /*
  * Creating keys for people who don't have one yet. Everything goes through
@@ -16,11 +16,8 @@ export type NewKey =
   | { provider: "azure"; vault: string; name: string; base?: Omit<AzureKms, "key"> }
   | { provider: "1password"; vault: string; title: string };
 
-/** The wizard's answer: an existing key, or one to create once the plan is approved. */
-export type KeyChoice = { kms: KmsConfig; newKey?: never } | { newKey: NewKey; kms?: never };
-
-const slug = (s: string, disallowed: RegExp) => s.replace(disallowed, "-").replace(/^-+|-+$/g, "") || "app";
-const PERSONAL_VAULT = /^(private|personal|employee)$/i;
+/** A name made of the allowed characters only. */
+export const slug = (s: string, disallowed: RegExp) => s.replace(disallowed, "-").replace(/^-+|-+$/g, "") || "app";
 
 /** What gets created and roughly what it costs, so nobody is surprised by a bill. */
 export function describeNewKey(k: NewKey): string {
@@ -70,9 +67,9 @@ export function keyCommands(k: NewKey, arn = "<new key ARN>"): string[][] {
 }
 
 /** Create the key and return the miljo.json config that uses it. */
-export async function createKey(k: NewKey, opts: { log?: (command: string) => void } = {}): Promise<KmsConfig> {
+export async function createKey(k: NewKey, log?: (command: string) => void): Promise<KmsConfig> {
   const run = (argv: string[], hint?: string) => {
-    opts.log?.(formatArgv(argv));
+    log?.(formatArgv(argv));
     return capture(argv, { what: "creating the key", hint, quiet: true });
   };
   switch (k.provider) {
@@ -81,7 +78,7 @@ export async function createKey(k: NewKey, opts: { log?: (command: string) => vo
       const arn = await run(createKey!, "check that you're logged in (`aws sso login`) and may call kms:CreateKey");
       if (!/^arn:aws[\w-]*:kms:/.test(arn)) throw new MiljoError(`aws kms create-key printed "${arn}", expected a key ARN`);
       // The alias is only a friendly name: the config uses the ARN.
-      await run(keyCommands(k, arn)[1]!).catch((err) => warn(`could not create the alias ${k.alias}: ${reason(err)}`));
+      await run(keyCommands(k, arn)[1]!).catch((err: Error) => warn(`could not create the alias ${k.alias}: ${err.message.split("\n").at(-1)!.trim()}`));
       return { provider: "aws", key: arn, ...k.base };
     }
     case "gcp": {
@@ -166,113 +163,4 @@ export function deriveNewKey(kms: KmsConfig, project: string, environment: strin
       return vault ? { provider: "1password", vault, title: `miljo ${project} ${environment}` } : undefined;
     }
   }
-}
-
-// --- Wizard questions. They only run read-only commands: nothing is created here. ---
-
-const probe = (argv: string[]) => capture(argv, { what: argv[0]!, quiet: true });
-const probeValue = (argv: string[]) => probe(argv).catch(() => "");
-const reason = (err: unknown) => (err as Error).message.split("\n").at(-1)!.trim().slice(0, 160);
-
-export async function askAwsKey(ask: Asker, project: string, out: Out): Promise<KeyChoice | undefined> {
-  let aliases: { AliasArn: string; AliasName: string; TargetKeyId?: string }[];
-  try {
-    aliases = JSON.parse(await probe(["aws", "kms", "list-aliases", "--output", "json"])).Aliases ?? [];
-  } catch (err) {
-    out(`  ${dim(`couldn't use the aws CLI (${reason(err)}). Log in with \`aws sso login\` and rerun, or enter a key ARN.`)}\n`);
-    return undefined;
-  }
-  aliases = aliases.filter((a) => a.TargetKeyId && !a.AliasName.startsWith("alias/aws/"));
-  const base = `alias/miljo/${slug(project, /[^\w/-]/g)}`;
-  let alias = base;
-  for (let i = 2; aliases.some((a) => a.AliasName === alias); i++) alias = `${base}-${i}`;
-
-  const choice = await ask.select(
-    "Which KMS key?",
-    [
-      { value: "new", label: "Create a new key", hint: `${alias} · about $1/month` },
-      ...aliases.slice(0, 15).map((a) => ({
-        // Store the key ARN, not the alias: re-pointing an alias later must not break decryption.
-        value: a.AliasArn.replace(/alias\/.+$/, `key/${a.TargetKeyId}`),
-        label: a.AliasName.replace(/^alias\//, ""),
-        hint: a.TargetKeyId,
-      })),
-      { value: "", label: "Enter an ARN" },
-    ],
-    "new",
-  );
-  if (choice !== "new") return choice ? { kms: { provider: "aws", key: choice } } : undefined;
-
-  const region = await ask.text("AWS region for the key", {
-    default: process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || (await probeValue(["aws", "configure", "get", "region"])) || "us-east-1",
-    validate: (v) => (/^[a-z]{2}(-[a-z]+)+-\d+$/.test(v) ? undefined : "e.g. eu-west-1"),
-  });
-  return { newKey: { provider: "aws", region, alias, description: `miljo: shared env for ${project}` } };
-}
-
-export async function askGcpKey(ask: Asker, project: string, out: Out): Promise<KeyChoice | undefined> {
-  if (!(await probeValue(["gcloud", "config", "get-value", "account"]))) {
-    out(`  ${dim("gcloud isn't logged in. Run `gcloud auth login` and rerun to create a key, or enter an existing one.")}\n`);
-    return undefined;
-  }
-  const create = await ask.select("Which Cloud KMS key?", [
-    { value: "new", label: "Create a new key", hint: "about $0.06/month" },
-    { value: "", label: "Enter a key resource name" },
-  ]);
-  if (!create) return undefined;
-  const current = await probeValue(["gcloud", "config", "get-value", "project"]);
-  const gcpProject = await ask.text("Google Cloud project for the key", {
-    default: current === "(unset)" ? "" : current,
-    validate: (v) => (/^[\w.:-]+$/.test(v) ? undefined : "a project id like acme-dev"),
-  });
-  const location = await ask.text("Location", {
-    default: "global",
-    hint: "global, or a region like europe-west1 if your data must stay there",
-    validate: (v) => (/^[a-z0-9-]+$/.test(v) ? undefined : "e.g. global or europe-west1"),
-  });
-  return { newKey: { provider: "gcp", project: gcpProject, location, keyRing: "miljo", key: slug(project, /[^\w-]/g).slice(0, 63) } };
-}
-
-export async function askAzureKey(ask: Asker, project: string, out: Out): Promise<KeyChoice | undefined> {
-  let vaults: string[];
-  try {
-    vaults = JSON.parse(await probe(["az", "keyvault", "list", "--query", "[].name", "-o", "json"]));
-  } catch (err) {
-    out(`  ${dim(`couldn't use the az CLI (${reason(err)}). Run \`az login\` and rerun, or enter a key identifier.`)}\n`);
-    return undefined;
-  }
-  if (!vaults.length) {
-    out(`  ${dim("No Key Vault in this subscription. Create one first: az keyvault create --name <name> --resource-group <group>")}\n`);
-    return undefined;
-  }
-  const name = slug(`miljo-${project}`, /[^0-9a-zA-Z-]/g);
-  const vault = await ask.select("Create a key in which Key Vault?", [
-    ...vaults.map((v) => ({ value: v, label: v, hint: `new RSA key "${name}"` })),
-    { value: "", label: "Use an existing key", hint: "enter its identifier" },
-  ]);
-  return vault ? { newKey: { provider: "azure", vault, name } } : undefined;
-}
-
-export async function askOnePasswordKey(ask: Asker, project: string, out: Out): Promise<KeyChoice | undefined> {
-  let vaults: { name: string }[];
-  try {
-    vaults = JSON.parse(await probe(["op", "vault", "list", "--format", "json"]));
-  } catch (err) {
-    out(`  ${dim(`couldn't use the op CLI (${reason(err)}). Sign in with \`op signin\` and rerun, or enter a secret reference.`)}\n`);
-    return undefined;
-  }
-  const title = `miljo ${project}`;
-  const vault = await ask.select(
-    "Create the shared secret in which 1Password vault? Everyone with access to it can decrypt.",
-    [
-      ...vaults.map((v) => ({
-        value: v.name,
-        label: v.name,
-        hint: PERSONAL_VAULT.test(v.name) ? "personal: teammates can't see it" : `new item "${title}"`,
-      })),
-      { value: "", label: "Use an existing item", hint: "enter its op:// reference" },
-    ],
-    vaults.find((v) => !PERSONAL_VAULT.test(v.name))?.name ?? "",
-  );
-  return vault ? { newKey: { provider: "1password", vault, title } } : undefined;
 }

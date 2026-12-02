@@ -1,3 +1,4 @@
+import { relative } from "node:path";
 import { createInterface, type Interface } from "node:readline";
 
 export interface Choice<T extends string> {
@@ -25,6 +26,12 @@ export const dim = (text: string) => style("2", text);
 
 export function warn(message: string): void {
   process.stderr.write(`${style("33", "miljo warning:")} ${message}\n`);
+}
+
+/** Path relative to the cwd, for messages. */
+export function display(path: string): string {
+  const rel = relative(process.cwd(), path);
+  return rel && !rel.startsWith("..") ? rel : path;
 }
 
 const Q = () => style("36", "?");
@@ -117,10 +124,4 @@ export function promptHidden(question: string): Promise<string> {
     stdin.resume();
     stdin.on("data", onData);
   });
-}
-
-export async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks).toString("utf8");
 }

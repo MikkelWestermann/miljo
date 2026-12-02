@@ -1,9 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { parseArgs } from "../src/cli";
 import { open, seal } from "../src/crypto";
-import { parseDotenv, serializeDotenv } from "../src/dotenv";
-import { signV4 } from "../src/providers/sigv4";
-import { mergeEnv } from "../src/run";
+import { formatValue, parseDotenv } from "../src/dotenv";
+import { signV4 } from "../src/providers/aws";
 
 describe("dotenv", () => {
   test("parses common syntax", () => {
@@ -37,7 +36,8 @@ describe("dotenv", () => {
 
   test("serialize round-trips", () => {
     const values = { A: 'quote " and \\ backslash', B: "multi\nline", C: "plain" };
-    expect(parseDotenv(serializeDotenv(values))).toEqual(values);
+    const serialized = Object.entries(values).map(([name, value]) => `${name}=${formatValue(value)}`).join("\n");
+    expect(parseDotenv(serialized)).toEqual(values);
   });
 });
 
@@ -78,40 +78,29 @@ describe("parseArgs", () => {
   test("anything that isn't a subcommand is run", () => {
     expect(parseArgs(["next", "dev", "--turbo", "-e", "x"])).toMatchObject({
       command: "run",
-      passthrough: ["next", "dev", "--turbo", "-e", "x"],
+      args: ["next", "dev", "--turbo", "-e", "x"],
     });
   });
   test("options before the command belong to mlj", () => {
     expect(parseArgs(["-e", "staging", "--override", "vite"])).toMatchObject({
       command: "run",
       flags: { env: "staging", override: true },
-      passthrough: ["vite"],
+      args: ["vite"],
     });
     expect(parseArgs(["--env=prod", "--", "ls", "-la"])).toMatchObject({
       command: "run",
       flags: { env: "prod" },
-      passthrough: ["ls", "-la"],
+      args: ["ls", "-la"],
     });
   });
   test("explicit run and subcommands", () => {
-    expect(parseArgs(["run", "-q", "--", "set", "x"])).toMatchObject({ command: "run", flags: { quiet: true }, passthrough: ["set", "x"] });
+    expect(parseArgs(["run", "-q", "--", "set", "x"])).toMatchObject({ command: "run", flags: { quiet: true }, args: ["set", "x"] });
     expect(parseArgs(["set", "A", "-e", "prod", "B=1"])).toMatchObject({
       command: "set",
       flags: { env: "prod" },
-      positionals: ["A", "B=1"],
+      args: ["A", "B=1"],
     });
     expect(parseArgs([])).toMatchObject({ command: "help" });
     expect(() => parseArgs(["--nope", "next"])).toThrow("unknown option --nope");
-  });
-});
-
-describe("mergeEnv", () => {
-  test("existing variables win unless override", () => {
-    expect(mergeEnv({ A: "shell" }, { A: "file", B: "file" }, false)).toEqual({
-      env: { A: "shell", B: "file" },
-      injected: 1,
-      kept: 1,
-    });
-    expect(mergeEnv({ A: "shell" }, { A: "file" }, true).env.A).toBe("file");
   });
 });

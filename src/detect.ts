@@ -1,7 +1,7 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { parseDotenv } from "./dotenv";
-import { inGitRepo } from "./git";
 
 /** What the setup wizard knows about the project before asking anything. */
 export interface Detection {
@@ -104,57 +104,41 @@ const RUNNERS = new Set([
 
 export function detect(cwd: string): Detection {
   const pkgPath = join(cwd, "package.json");
-  let pkg: any;
-  try {
-    pkg = existsSync(pkgPath) ? JSON.parse(readFileSync(pkgPath, "utf8")) : undefined;
-  } catch {
-    pkg = undefined;
-  }
+  const pkg = existsSync(pkgPath) ? JSON.parse(readFileSync(pkgPath, "utf8")) : undefined;
   const deps = new Set(Object.keys({ ...pkg?.dependencies, ...pkg?.devDependencies }));
-  const framework = FRAMEWORKS.find((f) => f.deps.some((d) => deps.has(d)));
-
-  const envFiles = readdirSync(cwd)
-    .filter((f) => /^\.env(\..+)?$/.test(f))
-    .sort()
-    .map((file) => {
-      const text = readFileSync(join(cwd, file), "utf8");
-      return {
-        file,
-        count: Object.keys(parseDotenv(text)).length,
-        encrypted: /^#miljo \{/m.test(text),
-        template: /\.(example|sample|template|dist|defaults)$/.test(file),
-      };
-    });
+  const has = (file: string) => existsSync(join(cwd, file));
+  const declared = typeof pkg?.packageManager === "string" ? pkg.packageManager.split("@")[0] : "";
+  const exts = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
+  const onPath = (command: string) =>
+    (process.env.PATH ?? "").split(delimiter).some((dir) => dir && exts.some((ext) => existsSync(join(dir, command + ext))));
 
   return {
     cwd,
     projectName: (typeof pkg?.name === "string" ? pkg.name.replace(/^@/, "").replace(/\//g, "-") : "") || basename(cwd),
-    framework,
-    packageManager: packageManager(cwd, pkg),
-    packageJson: pkg
-      ? { path: pkgPath, scripts: { ...pkg.scripts }, hasMiljo: deps.has("miljo") }
-      : undefined,
-    envFiles,
-    git: inGitRepo(cwd),
+    framework: FRAMEWORKS.find((f) => f.deps.some((d) => deps.has(d))),
+    packageManager:
+      has("bun.lock") || has("bun.lockb") ? "bun"
+      : has("pnpm-lock.yaml") ? "pnpm"
+      : has("yarn.lock") ? "yarn"
+      : has("package-lock.json") ? "npm"
+      : ["bun", "pnpm", "yarn"].includes(declared) ? declared
+      : "npm",
+    packageJson: pkg && { path: pkgPath, scripts: { ...pkg.scripts }, hasMiljo: deps.has("miljo") },
+    envFiles: readdirSync(cwd)
+      .filter((f) => /^\.env(\..+)?$/.test(f))
+      .sort()
+      .map((file) => {
+        const text = readFileSync(join(cwd, file), "utf8");
+        return {
+          file,
+          count: Object.keys(parseDotenv(text)).length,
+          encrypted: /^#miljo \{/m.test(text),
+          template: /\.(example|sample|template|dist|defaults)$/.test(file),
+        };
+      }),
+    git: spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd, stdio: "ignore" }).status === 0,
     clis: { aws: onPath("aws"), gcloud: onPath("gcloud"), az: onPath("az"), op: onPath("op") },
   };
-}
-
-function packageManager(cwd: string, pkg: any): PackageManager {
-  const has = (f: string) => existsSync(join(cwd, f));
-  if (has("bun.lock") || has("bun.lockb")) return "bun";
-  if (has("pnpm-lock.yaml")) return "pnpm";
-  if (has("yarn.lock")) return "yarn";
-  if (has("package-lock.json")) return "npm";
-  const declared = typeof pkg?.packageManager === "string" ? pkg.packageManager.split("@")[0] : "";
-  return ["bun", "pnpm", "yarn"].includes(declared) ? declared : "npm";
-}
-
-function onPath(command: string): boolean {
-  const exts = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
-  return (process.env.PATH ?? "")
-    .split(delimiter)
-    .some((dir) => dir && exts.some((ext) => existsSync(join(dir, command + ext))));
 }
 
 export interface ScriptCandidate {
@@ -171,27 +155,12 @@ const ASSIGNMENTS = /^((?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)*)(.*)$/s
 
 /** package.json scripts that start an app or tool that may need the env. */
 export function scriptCandidates(scripts: Record<string, string>): ScriptCandidate[] {
-  return Object.entries(scripts)
-    .map(([name, command]) => {
-      const [, assignments = "", program = ""] = ASSIGNMENTS.exec(command.trim())!;
-      return { name, command, assignments, program };
-    })
-    .filter(({ name, program }) => {
-      const first = program.split(/\s+/)[0] ?? "";
-      return first !== "mlj" && first !== "miljo" && (RUNNERS.has(first) || name === "dev");
-    })
-    .map(({ name, command, assignments, program }) => ({
-      name,
-      command,
-      withMiljo: `${assignments}mlj ${program}`,
-      compound: /[&|;<>]|\$\(/.test(command),
-    }));
-}
-
-export function installCommand(pm: PackageManager): string {
-  return { bun: "bun add -d miljo", pnpm: "pnpm add -D miljo", yarn: "yarn add -D miljo", npm: "npm i -D miljo" }[pm];
-}
-
-export function runScriptCommand(pm: PackageManager, script: string): string {
-  return pm === "npm" ? `npm run ${script}` : `${pm} ${pm === "bun" ? "run " : ""}${script}`;
+  const candidates: ScriptCandidate[] = [];
+  for (const [name, command] of Object.entries(scripts)) {
+    const [, assignments = "", program = ""] = ASSIGNMENTS.exec(command.trim())!;
+    const first = program.split(/\s+/)[0]!;
+    if (first === "mlj" || first === "miljo" || (!RUNNERS.has(first) && name !== "dev")) continue;
+    candidates.push({ name, command, withMiljo: `${assignments}mlj ${program}`, compound: /[&|;<>]|\$\(/.test(command) });
+  }
+  return candidates;
 }
