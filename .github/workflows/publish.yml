@@ -21,11 +21,13 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
-      # Trusted publishing needs npm >= 11.5.1, which ships with Node 24.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+
+      # `npm stage` needs npm >= 11.15.0, newer than what Node 24 may bundle.
+      - run: npm install -g npm@11
 
       - name: Check whether this version is already published
         id: check
@@ -43,6 +45,11 @@ jobs:
       - if: steps.check.outputs.publish == 'true'
         run: bun install --frozen-lockfile
 
-      # prepublishOnly runs typecheck, tests and the build.
       - if: steps.check.outputs.publish == 'true'
-        run: npm publish --access public
+        run: bun run typecheck && bun test && bun run build
+
+      # Stages the release; it goes live once a maintainer approves it on
+      # npmjs.com (Staged Packages) or with `npm stage approve <id>`, using 2FA.
+      # Checks and build already ran above, so lifecycle scripts are skipped.
+      - if: steps.check.outputs.publish == 'true'
+        run: npm stage publish --access public --ignore-scripts
