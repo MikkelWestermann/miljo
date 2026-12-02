@@ -256,6 +256,14 @@ miljo tries, in order: a key this machine already has, the KMS with whatever clo
 - **One environment at a time.** Pairing for `dev` gives nothing for `staging` or `prod`.
 - **Revoking:** `mlj rotate -e dev` on a machine with KMS access gives the environment a new data key. Every paired machine then has to pair again. As with any revocation, rotate the actual credentials too if the machine shouldn't keep what it has already seen. `mlj unpair` on the machine just deletes its key.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/MikkelWestermann/miljo/main/assets/pairing-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/MikkelWestermann/miljo/main/assets/pairing-light.svg">
+    <img src="https://raw.githubusercontent.com/MikkelWestermann/miljo/main/assets/pairing-light.svg" alt="Pairing: the VPS makes a throwaway keypair and shows a code; you copy it to your laptop, which unlocks the data key with the KMS, seals it to the VPS's public key and drops it in a relay mailbox; the VPS collects it with a token only it knows, opens it, checks it against .env.dev and stores it." width="960">
+  </picture>
+</p>
+
 How it stays secure:
 
 - `mlj pair` makes a throwaway X25519 keypair. The code holds only its **public** key and a mailbox id.
