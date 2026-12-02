@@ -62,6 +62,8 @@ export interface ConfigFile {
   /** Environment used when no -e/-f/MILJO_ENV is given. Defaults to "dev". */
   defaultEnvironment?: string;
   environments?: Record<string, EnvironmentConfig>;
+  /** Relay used by `mlj pair` to hand data keys to other machines. Defaults to miljo's public relay. */
+  relay?: string;
 }
 
 export interface Config {
@@ -104,6 +106,7 @@ export function loadConfig(path?: string): Config {
     throw new MiljoError(`${CONFIG_FILE}: "project" must be a name like "acme-web"`);
   }
   if (raw.kms) validateKms(raw.kms, "kms");
+  if (raw.relay !== undefined && typeof raw.relay !== "string") throw new MiljoError(`${CONFIG_FILE}: "relay" must be a URL`);
   const defaultEnvironment = raw.defaultEnvironment ?? "dev";
   const environments = [...new Set([defaultEnvironment, ...Object.keys(raw.environments ?? {})])];
   for (const name of environments) {

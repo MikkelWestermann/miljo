@@ -6,6 +6,8 @@ import { keyId, open, seal } from "./crypto";
 import { parseDotenv } from "./dotenv";
 import { EnvFile, isEncrypted, type Meta } from "./envfile";
 import { MiljoError } from "./errors";
+import { pendingPairings, storedKey } from "./machine";
+import { collectGrant } from "./pairing";
 import { createProvider, describeKms, kmsIdentity } from "./providers";
 import { gitIgnored } from "./shell";
 import { display, warn } from "./ui";
@@ -55,8 +57,60 @@ async function newMeta(ctx: Context): Promise<{ meta: Meta; key: Buffer }> {
   return { meta, key };
 }
 
-/** Unwrap the file's data key. One KMS call. */
+/**
+ * The file's data key: from this machine's pairing (`mlj pair`) if it has one,
+ * otherwise unwrapped by the KMS (one call).
+ */
 export async function unlock(ctx: Context, meta: Meta): Promise<Buffer> {
+  const paired = storedKey(ctx.project, ctx.environment, meta.keyId) ?? (await collectPending(ctx, meta));
+  if (paired) return paired;
+  try {
+    return await unwrapWithKms(ctx, meta);
+  } catch (err) {
+    if (!(err instanceof MiljoError)) throw err;
+    const waiting = pendingPairings(ctx.project, ctx.environment).length > 0;
+    const pairHint = waiting
+      ? "this machine's pairing is still waiting: run the `mlj grant` command `mlj pair` printed, on a machine with access"
+      : `or, without KMS access here, pair this machine: \`mlj pair -e ${ctx.environment}\``;
+    throw new MiljoError(err.message, err.hint ? `${err.hint}; ${pairHint}` : pairHint);
+  }
+}
+
+/** Pick up a grant for a pairing started on this machine, if one has arrived. */
+async function collectPending(ctx: Context, meta: Meta): Promise<Buffer | undefined> {
+  for (const pending of pendingPairings(ctx.project, ctx.environment)) {
+    if (pending.keyId !== meta.keyId) continue;
+    try {
+      const key = await collectGrant(pending, (k) => verifyDataKey(ctx, readEnvFile(ctx)!, k));
+      if (key) {
+        process.stderr.write(`${display(ctx.file)}: this machine is now paired for ${ctx.project}/${ctx.environment}\n`);
+        return key;
+      }
+    } catch (err) {
+      warn((err as Error).message);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Throws unless `key` is the data key of `file`: its fingerprint matches and it
+ * opens every encrypted value (AES-GCM authenticates each one, so a planted key fails).
+ */
+export function verifyDataKey(ctx: Context, file: EnvFile, key: Buffer): void {
+  if (!file.meta || keyId(key) !== file.meta.keyId) throw new MiljoError(`the received key isn't the data key of ${display(ctx.file)}`);
+  const encrypted = [...file.vars()].filter(([, value]) => isEncrypted(value) && value.split(":")[1] === file.meta!.keyId);
+  if (encrypted.length === 0) throw new MiljoError(`${display(ctx.file)} has no encrypted values to check a key against`);
+  for (const [name, value] of encrypted) {
+    try {
+      open(key, Buffer.from(value.split(":")[2]!, "base64"), valueAad(ctx, name));
+    } catch {
+      throw new MiljoError(`the received key doesn't decrypt ${name} in ${display(ctx.file)}`, "run `mlj pair` again");
+    }
+  }
+}
+
+async function unwrapWithKms(ctx: Context, meta: Meta): Promise<Buffer> {
   let kms = ctx.kms;
   const configured = kmsIdentity(ctx.kms);
   const moved = configured.provider !== meta.kms.provider || configured.key !== meta.kms.key || configured.region !== meta.kms.region;
