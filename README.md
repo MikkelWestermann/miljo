@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <code>npm i -D miljo</code> · <code>mlj next dev</code>
+  <code>npm i -D mlj</code> · <code>mlj next dev</code>
 </p>
 
 ---
@@ -43,7 +43,7 @@ miljo borrows from tools that got this right:
 ## Install
 
 ```sh
-npm i -D miljo        # or bun add -d / pnpm add -D
+npm i -D mlj          # or bun add -d / pnpm add -D
 ```
 
 Wrap the commands that need your env:

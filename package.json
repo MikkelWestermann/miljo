@@ -1,5 +1,5 @@
 {
-  "name": "miljo",
+  "name": "mlj",
   "version": "0.1.0",
   "description": "Share your dev environment through git, encrypted with the KMS you already have. `mlj next dev`.",
   "type": "module",
