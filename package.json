@@ -1,11 +1,12 @@
 {
-  "name": "mlj",
+  "name": "mlj-cli",
   "version": "0.1.0",
   "description": "Share your dev environment through git, encrypted with the KMS you already have. `mlj next dev`.",
   "type": "module",
   "bin": {
     "mlj": "dist/mlj.js",
-    "miljo": "dist/mlj.js"
+    "miljo": "dist/mlj.js",
+    "mlj-cli": "dist/mlj.js"
   },
   "files": [
     "dist/mlj.js",

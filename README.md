@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <code>npm i -D mlj</code> · <code>mlj next dev</code>
+  <code>npm i -D mlj-cli</code> · <code>mlj next dev</code>
 </p>
 
 ---
@@ -43,7 +43,7 @@ miljo borrows from tools that got this right:
 ## Install
 
 ```sh
-npm i -D mlj          # or bun add -d / pnpm add -D
+npm i -D mlj-cli      # or bun add -d / pnpm add -D
 ```
 
 Wrap the commands that need your env:
@@ -84,7 +84,7 @@ The header is treated as untrusted input. It only records *which* key wraps the 
 ## Quick start
 
 ```sh
-npx mlj init
+npx mlj-cli init
 ```
 
 The setup wizard looks at your project before it asks anything:
