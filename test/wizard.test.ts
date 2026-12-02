@@ -8,6 +8,9 @@ import { fakeClis } from "./fakes";
 import type { Asker } from "../src/ui";
 import { runWizard } from "../src/wizard";
 
+// The wizard colors its output on a terminal; the assertions match plain text.
+process.env.NO_COLOR = "1";
+
 const BIN = resolve(import.meta.dir, "../src/bin.ts");
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -124,7 +127,7 @@ describe("setup wizard", () => {
     expect(out).toContain("Next.js · pnpm · git");
     expect(out).toContain('skipping "lint"');
     expect(out).toContain("NEXT_PUBLIC_");
-    expect(out).toContain("pnpm add -D miljo");
+    expect(out).toContain("pnpm add -D mlj");
 
     expect(JSON.parse(readFileSync(join(dir, "miljo.json"), "utf8"))).toEqual({
       project: "acme-web",

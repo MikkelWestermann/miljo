@@ -221,7 +221,7 @@ async function apply(p: Plan, d: Detection, out: Out) {
   const changed = [CONFIG_FILE, p.envFile, ...(p.gitignore.length ? [".gitignore"] : []), ...(p.scripts.length ? ["package.json"] : [])];
   const runDev = !p.scripts.some((s) => s.name === "dev") ? "mlj <your dev command>" : pm === "npm" || pm === "bun" ? `${pm} run dev` : `${pm} dev`;
   out(`\n${bold("Next")}\n`);
-  if (d.packageJson && !d.packageJson.hasMiljo) out(`  ${pm === "npm" ? "npm i -D" : pm === "bun" ? "bun add -d" : `${pm} add -D`} miljo\n`);
+  if (d.packageJson && !d.packageJson.hasMiljo) out(`  ${pm === "npm" ? "npm i -D" : pm === "bun" ? "bun add -d" : `${pm} add -D`} mlj\n`);
   out(`  git add ${changed.join(" ")} && git commit -m "Share dev env with miljo"\n`);
   out(`\n${bold("Your teammates")} need\n`);
   for (const line of accessHint(kms)) out(`  ${line}\n`);
