@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.png">
-    <img src="assets/logo-light.png" alt="miljo" width="320">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/MikkelWestermann/miljo/main/assets/logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/MikkelWestermann/miljo/main/assets/logo-light.png">
+    <img src="https://raw.githubusercontent.com/MikkelWestermann/miljo/main/assets/logo-light.png" alt="miljo" width="320">
   </picture>
 </p>
 
@@ -11,7 +11,11 @@
 </p>
 
 <p align="center">
-  <code>npm i -D miljo</code> · <code>mlj next dev</code>
+  <code>npm i -D mlj-cli</code> · <code>mlj next dev</code>
+</p>
+
+<p align="center">
+  Zero dependencies · no cloud SDKs · one file, ~30 KB download
 </p>
 
 ---
@@ -43,8 +47,10 @@ miljo borrows from tools that got this right:
 ## Install
 
 ```sh
-npm i -D miljo        # or bun add -d / pnpm add -D
+npm i -D mlj-cli      # or bun add -d / pnpm add -D
 ```
+
+**Zero dependencies.** The package is a single ~56 KB file (~30 KB download) with nothing in `dependencies`, so installing it adds no transitive packages to your lockfile and nothing to audit beyond miljo itself. It talks to each KMS over its REST API, so you don't need any cloud SDKs either.
 
 Wrap the commands that need your env:
 
@@ -84,7 +90,7 @@ The header is treated as untrusted input. It only records *which* key wraps the 
 ## Quick start
 
 ```sh
-npx mlj init
+npx mlj-cli init
 ```
 
 The setup wizard looks at your project before it asks anything:
@@ -304,7 +310,7 @@ Commands run through your shell, from the directory you run `mlj` in, with `MILJ
 
 ## Distribution
 
-- **npm (default):** the package ships `dist/mlj.js`, a single ~28 KB bundle with no dependencies. It runs on Node ≥ 18 or Bun, so as a dev dependency it costs almost nothing.
+- **npm (default):** the package ships `dist/mlj.js`, a single ~56 KB bundle with no dependencies. It runs on Node ≥ 18 or Bun, so as a dev dependency it costs almost nothing.
 - **Standalone binaries:** `bun run compile` builds self-contained executables for linux, macOS and Windows (x64/arm64) in `dist/bin/`. They're about 80 MB each because they embed the Bun runtime. Use them for GitHub releases or non-JS projects. They're built with `.env` autoloading disabled, so only miljo decides what reaches your command.
 
 ```sh

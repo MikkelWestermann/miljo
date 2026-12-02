@@ -123,7 +123,7 @@ export function detect(cwd: string): Detection {
       : has("package-lock.json") ? "npm"
       : ["bun", "pnpm", "yarn"].includes(declared) ? declared
       : "npm",
-    packageJson: pkg && { path: pkgPath, scripts: { ...pkg.scripts }, hasMiljo: deps.has("miljo") },
+    packageJson: pkg && { path: pkgPath, scripts: { ...pkg.scripts }, hasMiljo: deps.has("mlj-cli") },
     envFiles: readdirSync(cwd)
       .filter((f) => /^\.env(\..+)?$/.test(f))
       .sort()
