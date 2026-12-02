@@ -1,6 +1,6 @@
 {
   "name": "mlj-cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Share your dev environment through git, encrypted with the KMS you already have. `mlj next dev`.",
   "type": "module",
   "repository": {
@@ -21,7 +21,16 @@
   "engines": {
     "node": ">=18"
   },
-  "keywords": ["env", "dotenv", "secrets", "kms", "envelope-encryption", "aws", "gcp", "azure"],
+  "keywords": [
+    "env",
+    "dotenv",
+    "secrets",
+    "kms",
+    "envelope-encryption",
+    "aws",
+    "gcp",
+    "azure"
+  ],
   "scripts": {
     "dev": "bun src/bin.ts",
     "build": "bun run scripts/build.ts",
