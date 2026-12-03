@@ -44,7 +44,7 @@ export async function runWizard(cwd: string, ask: Asker, out: Out = (t) => proce
 
   const found = (b: boolean, name: string) => (b ? style("32", name) : dim(name));
   out(`\n${bold("miljo setup")}  ${dim("share your dev env through git, encrypted with your own KMS")}\n\n`);
-  out(`  ${dim("project    ")}${[d.framework?.name ?? (d.packageJson ? "Node.js" : "no package.json"), d.packageJson ? d.packageManager : "", d.git ? "git" : "no git repo"].filter(Boolean).join(" · ")}\n`);
+  out(`  ${dim("project    ")}${[d.framework?.name ?? (d.packageJson ? "Node.js" : "no package.json"), d.packageJson ? d.packageManager : "", d.git ? "git repo" : "no git repo"].filter(Boolean).join(", ")}\n`);
   out(`  ${dim("env files  ")}${d.envFiles.map((f) => `${f.file} (${f.encrypted ? "miljo" : f.template ? "template" : f.count})`).join(", ") || "none"}\n`);
   out(`  ${dim("cloud CLIs ")}${[found(d.clis.aws, "aws"), found(d.clis.gcloud, "gcloud"), found(d.clis.az, "az"), found(d.clis.op, "op")].join("  ")}\n\n`);
 
@@ -329,7 +329,7 @@ async function askAwsKey(ask: Asker, project: string, out: Out): Promise<KeyChoi
   const choice = await ask.select(
     "Which KMS key?",
     [
-      { value: "new", label: "Create a new key", hint: `${alias} · about $1/month` },
+      { value: "new", label: "Create a new key", hint: `${alias}, about $1/month` },
       ...aliases.slice(0, 15).map((a) => ({
         // Store the key ARN, not the alias: re-pointing an alias later must not break decryption.
         value: a.AliasArn.replace(/alias\/.+$/, `key/${a.TargetKeyId}`),

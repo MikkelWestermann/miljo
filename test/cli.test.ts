@@ -389,7 +389,7 @@ describe("files", () => {
 
     const res = await mlj(dir, ["sh", "-c", 'printf "%s|%s|%s" "$DATABASE_URL" "$API_KEY" "$MY_FLAG"'], { env: everyone });
     expect(res.stdout).toBe("my-db|shared-key|on");
-    expect(res.stderr).toContain(".env.local: DATABASE_URL, MY_FLAG");
+    expect(res.stderr).toContain(".env.local overrode DATABASE_URL, MY_FLAG");
 
     // Exports in the shell still win over both files.
     expect((await mlj(dir, ["printenv", "DATABASE_URL"], { env: { ...everyone, DATABASE_URL: "shell-db" } })).stdout).toBe("shell-db\n");

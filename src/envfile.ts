@@ -8,7 +8,7 @@ import { display } from "./ui";
 /**
  * An env file is an ordinary .env file:
  *
- *   #miljo encrypted env · names are readable, values need KMS access · edit with `mlj set`
+ *   #miljo encrypted env. Names are readable; values need KMS access. Edit with `mlj set` or `mlj encrypt`.
  *   #miljo {"v":1,"project":"acme-web","name":"staging","kms":{…},"wrappedKey":"…","keyId":"3f9a07c2"}
  *   # Database
  *   DATABASE_URL=encrypted:3f9a07c2:5HKVBNnqzoRNL2TmMdhVc…
@@ -43,7 +43,7 @@ export const NAME_RE = /^[A-Za-z_][\w.-]*$/;
 
 export const isEncrypted = (value: string) => value.startsWith("encrypted:");
 
-const BANNER = "#miljo encrypted env · names are readable, values need KMS access · edit with `mlj set` or `mlj encrypt`";
+const BANNER = "#miljo encrypted env. Names are readable; values need KMS access. Edit with `mlj set` or `mlj encrypt`.";
 
 export class EnvFile {
   entries: Entry[] = [];

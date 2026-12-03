@@ -125,7 +125,7 @@ describe("pairing", () => {
     cpSync(repo, worktree, { recursive: true });
     const before = relayCalls.length;
     expect(await mlj(worktree, PRINT, box.env)).toMatchObject({ code: 0, stdout: "postgres://dev|abc" });
-    expect((await mlj(worktree, ["ls"], box.env)).stderr).toContain("this machine is paired for it");
+    expect((await mlj(worktree, ["ls"], box.env)).stderr).toContain("this machine is paired");
     expect(relayCalls.length).toBe(before);
 
     // The box can also edit values: it has the data key, and editing doesn't need the KMS.

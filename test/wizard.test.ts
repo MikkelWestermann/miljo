@@ -124,7 +124,7 @@ describe("setup wizard", () => {
     let out = "";
     await runWizard(dir, ask, (t) => (out += t));
     expect(ask.left()).toBe(0);
-    expect(out).toContain("Next.js · pnpm · git");
+    expect(out).toContain("Next.js, pnpm, git repo");
     expect(out).toContain('skipping "lint"');
     expect(out).toContain("NEXT_PUBLIC_");
     expect(out).toContain("pnpm add -D mlj");

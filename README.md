@@ -11,11 +11,11 @@
 </p>
 
 <p align="center">
-  <code>npm i -D mlj-cli</code> · <code>mlj next dev</code>
+  <code>npm i -D mlj-cli</code>, then <code>mlj next dev</code>
 </p>
 
 <p align="center">
-  Zero dependencies · zero config · no cloud SDKs · ~35 KB download
+  Zero dependencies, zero config, no cloud SDKs. About 35 KB to download.
 </p>
 
 ---
@@ -81,7 +81,7 @@ Then run [`mlj init`](#quick-start) once to pick a key and encrypt what you have
 Each env file is an ordinary `.env` file, committed to git:
 
 ```sh
-#miljo encrypted env · names are readable, values need KMS access · edit with `mlj set` or `mlj encrypt`
+#miljo encrypted env. Names are readable; values need KMS access. Edit with `mlj set` or `mlj encrypt`.
 #miljo {"v":1,"project":"acme-web","name":"dev","kms":{"provider":"aws","key":"arn:aws:kms:…"},"wrappedKey":"AQICAHh…","keyId":"3f9a07c2"}
 # Database
 DATABASE_URL=encrypted:3f9a07c2:5HKVBNnqzoRNL2TmMdhVc/jw7fr8Nkl5…
@@ -159,7 +159,7 @@ Precedence, highest first:
 `mlj` lists the names it took from the overrides file on every run, so an override never goes unnoticed:
 
 ```
-[miljo] .env.dev: injected 14 variables · .env.local: DATABASE_URL, MY_DEBUG
+[miljo] .env.dev: injected 14 variables; .env.local overrode DATABASE_URL, MY_DEBUG
 ```
 
 Teammates without the file get the shared values.

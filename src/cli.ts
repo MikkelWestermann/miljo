@@ -161,9 +161,9 @@ async function run(flags: Flags, argv: string[]) {
   const kept = flags.override ? 0 : Object.keys(values).filter((name) => process.env[name] !== undefined).length;
 
   const parts = [`injected ${plural(Object.keys(values).length - kept, "variable")}`];
-  if (overridden.length) parts.push(`${display(ctx.local!)}: ${overridden.slice(0, 4).join(", ")}${overridden.length > 4 ? ", …" : ""}`);
+  if (overridden.length) parts.push(`${display(ctx.local!)} overrode ${overridden.slice(0, 4).join(", ")}${overridden.length > 4 ? ", …" : ""}`);
   if (kept) parts.push(`kept ${kept} already set in your shell (--override replaces them)`);
-  info(`${display(ctx.file)}: ${parts.join(" · ")}`);
+  info(`${display(ctx.file)}: ${parts.join("; ")}`);
   await exec(argv, env);
 }
 
@@ -212,7 +212,7 @@ function list(flags: Flags) {
   const file = readEnvFile(ctx);
   const vars = file?.vars() ?? new Map<string, string>();
   if (file?.meta) {
-    const paired = storedKey(ctx, file.meta.keyId) ? " · this machine is paired for it" : "";
+    const paired = storedKey(ctx, file.meta.keyId) ? " (this machine is paired)" : "";
     info(`${display(ctx.file)}: ${describeKms(file.meta.kms)}${paired}`);
   }
   if (vars.size === 0) info(`no values in ${display(ctx.file)} yet`);
