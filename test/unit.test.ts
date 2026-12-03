@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { parseArgs } from "../src/cli";
 import { open, seal } from "../src/crypto";
-import { formatValue, parseDotenv } from "../src/dotenv";
+import { formatValue, parseDotenv } from "../src/envfile";
 import { signV4 } from "../src/providers/aws";
 
 describe("dotenv", () => {

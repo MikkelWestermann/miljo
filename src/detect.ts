@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
-import { parseDotenv } from "./dotenv";
+import { parseDotenv } from "./envfile";
 
 /** What the setup wizard knows about the project before asking anything. */
 export interface Detection {
@@ -15,7 +15,7 @@ export interface Detection {
   clis: Record<"aws" | "gcloud" | "az" | "op", boolean>;
 }
 
-export interface Framework {
+interface Framework {
   name: string;
   /** Any of these dependencies means the project uses it. */
   deps: string[];
@@ -25,7 +25,7 @@ export interface Framework {
   note?: string;
 }
 
-export type PackageManager = "bun" | "pnpm" | "yarn" | "npm";
+type PackageManager = "bun" | "pnpm" | "yarn" | "npm";
 
 const VITE_FILES = [".env", ".env.local", ".env.development", ".env.development.local", ".env.production", ".env.production.local"];
 
@@ -141,7 +141,7 @@ export function detect(cwd: string): Detection {
   };
 }
 
-export interface ScriptCandidate {
+interface ScriptCandidate {
   name: string;
   command: string;
   /** The script run through mlj. */

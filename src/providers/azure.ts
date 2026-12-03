@@ -1,14 +1,12 @@
 import type { AzureKms } from "../config";
 import { MiljoError } from "../errors";
 import { capture } from "../shell";
-import { requestJson } from "./http";
-import type { Provider } from ".";
+import { requestJson, type Provider } from ".";
 
-const ALG = "RSA-OAEP-256";
 /** Hosts an Azure token may be sent to when the key comes from an env file rather than miljo.json. */
 const KNOWN_SUFFIXES = [".vault.azure.net", ".vault.azure.cn", ".vault.usgovcloudapi.net", ".managedhsm.azure.net"];
 
-function parseKey(id: string): { origin: string; name: string; version?: string } {
+function parseKey(id: string) {
   const m = /^(https?:\/\/[^/]+)\/keys\/([\w-]+)(?:\/([\w-]+))?\/?$/.exec(id);
   if (!m) throw new MiljoError(`azure: "key" must be a key identifier like https://<vault>.vault.azure.net/keys/<name>, got "${id}"`);
   return { origin: m[1]!, name: m[2]!, version: m[3] };
@@ -21,9 +19,7 @@ function parseKey(id: string): { origin: string; name: string; version?: string 
 export function azureProvider(cfg: AzureKms, untrusted: boolean): Provider {
   const key = parseKey(cfg.key);
   const host = new URL(key.origin).hostname;
-  if (untrusted && !KNOWN_SUFFIXES.some((s) => host.endsWith(s))) {
-    throw new MiljoError(`azure: refusing to use unrecognised key vault host ${key.origin}`);
-  }
+  if (untrusted && !KNOWN_SUFFIXES.some((s) => host.endsWith(s))) throw new MiljoError(`azure: refusing to use unrecognised key vault host ${key.origin}`);
   const keyUrl = `${key.origin}/keys/${key.name}`;
 
   async function call(url: string, operation: string, body?: object) {
@@ -45,7 +41,7 @@ export function azureProvider(cfg: AzureKms, untrusted: boolean): Provider {
   return {
     async wrap(dataKey) {
       const kid = key.version ? `${keyUrl}/${key.version}` : (await call(keyUrl, "get")).key.kid;
-      const out = await call(`${kid}/wrapkey`, "wrapKey", { alg: ALG, value: dataKey.toString("base64url") });
+      const out = await call(`${kid}/wrapkey`, "wrapKey", { alg: "RSA-OAEP-256", value: dataKey.toString("base64url") });
       return { wrapped: out.value, keyVersion: out.kid };
     },
     async unwrap({ wrapped, keyVersion }) {
@@ -54,7 +50,7 @@ export function azureProvider(cfg: AzureKms, untrusted: boolean): Provider {
       if (target.origin !== key.origin || target.name !== key.name) {
         throw new MiljoError(`azure: env file key ${keyVersion} does not match the configured key ${cfg.key}`);
       }
-      const out = await call(`${keyUrl}${target.version ? `/${target.version}` : ""}/unwrapkey`, "unwrapKey", { alg: ALG, value: wrapped });
+      const out = await call(`${keyUrl}${target.version ? `/${target.version}` : ""}/unwrapkey`, "unwrapKey", { alg: "RSA-OAEP-256", value: wrapped });
       return Buffer.from(out.value, "base64url");
     },
   };

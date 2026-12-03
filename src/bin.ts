@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { main } from "./cli";
-import { parseDotenv } from "./dotenv";
+import { parseDotenv } from "./envfile";
 import { MiljoError } from "./errors";
 import { dim, style } from "./ui";
 

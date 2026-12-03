@@ -1,7 +1,7 @@
 import { relative } from "node:path";
 import { createInterface, type Interface } from "node:readline";
 
-export interface Choice<T extends string> {
+interface Choice<T extends string> {
   value: T;
   label: string;
   hint?: string;
