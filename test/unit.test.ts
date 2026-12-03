@@ -82,22 +82,22 @@ describe("parseArgs", () => {
     });
   });
   test("options before the command belong to mlj", () => {
-    expect(parseArgs(["-e", "staging", "--override", "vite"])).toMatchObject({
+    expect(parseArgs(["-f", ".env.staging", "--override", "vite"])).toMatchObject({
       command: "run",
-      flags: { env: "staging", override: true },
+      flags: { file: ".env.staging", override: true },
       args: ["vite"],
     });
-    expect(parseArgs(["--env=prod", "--", "ls", "-la"])).toMatchObject({
+    expect(parseArgs(["--file=.env.prod", "--", "ls", "-la"])).toMatchObject({
       command: "run",
-      flags: { env: "prod" },
+      flags: { file: ".env.prod" },
       args: ["ls", "-la"],
     });
   });
   test("explicit run and subcommands", () => {
     expect(parseArgs(["run", "-q", "--", "set", "x"])).toMatchObject({ command: "run", flags: { quiet: true }, args: ["set", "x"] });
-    expect(parseArgs(["set", "A", "-e", "prod", "B=1"])).toMatchObject({
+    expect(parseArgs(["set", "A", "-f", ".env.prod", "B=1"])).toMatchObject({
       command: "set",
-      flags: { env: "prod" },
+      flags: { file: ".env.prod" },
       args: ["A", "B=1"],
     });
     expect(parseArgs([])).toMatchObject({ command: "help" });

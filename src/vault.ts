@@ -1,19 +1,22 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { basename } from "node:path";
-import type { Context, KmsConfig } from "./config";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { isatty } from "node:tty";
+import type { CommandKms, Context, KmsConfig } from "./config";
 import { decryptValue, encryptValue, keyId } from "./crypto";
-import { isEncrypted, parseDotenv, requireEnvFile, type EnvFile, type Meta } from "./envfile";
+import { EnvFile, fileFlag, isEncrypted, parseDotenv, requireEnvFile, type Meta } from "./envfile";
 import { MiljoError } from "./errors";
 import { pairedKey, pairThisMachine } from "./pairing";
-import { createProvider, describeKms, kmsIdentity } from "./providers";
-import { gitIgnored } from "./shell";
-import { display, warn } from "./ui";
+import { createProvider, describeKms, kmsIdentity, type KmsIdentity } from "./providers";
+import { formatArgv, gitIgnored } from "./shell";
+import { display, terminalAsker, warn } from "./ui";
 
 /*
- * Envelope encryption over an environment's .env file: every encrypted value
- * is AES-256-GCM under one data key, and the KMS only wraps that data key
- * (stored in the file's #miljo header).
+ * Envelope encryption over a .env file: every encrypted value is AES-256-GCM
+ * under one data key, and the KMS only wraps that data key (stored in the
+ * file's #miljo header, with which key wrapped it). Each value is bound to the
+ * project, the file's name and the variable, so ciphertext can't be moved
+ * between them.
  */
 
 /**
@@ -31,48 +34,96 @@ export async function unlock(ctx: Context, file: EnvFile, pair = true): Promise<
   } catch (err) {
     if (!(err instanceof MiljoError)) throw err;
     if (pair && ctx.relay && !process.env.CI) return pairThisMachine(ctx, file, ctx.relay, err);
-    throw new MiljoError(err.message, `${err.hint ? `${err.hint}; ` : ""}or, without KMS access here, pair this machine: \`mlj pair -e ${ctx.environment}\``);
+    const pairHint = ctx.relay
+      ? `or, without KMS access here, pair this machine: \`mlj pair${fileFlag(ctx)}\``
+      : "or, without KMS access here, pair this machine with `mlj pair` (needs a relay)";
+    throw new MiljoError(err.message, err.hint ? `${err.hint}; ${pairHint}` : pairHint);
   }
 }
 
-async function unwrapWithKms(ctx: Context, meta: Meta): Promise<Buffer> {
-  let kms = ctx.kms;
-  const configured = kmsIdentity(ctx.kms);
-  const moved = configured.provider !== meta.kms.provider || configured.key !== meta.kms.key || configured.region !== meta.kms.region;
-  if (moved) {
-    // miljo.json now points at another key. Unlock with the key the file
-    // records (cloud keys only, never commands) until `mlj rotate` moves it.
-    if (meta.kms.provider === "command") {
+/**
+ * The key to use for a file sealed with `id`: the key its header names, with
+ * your settings for that provider (profile, endpoint, token command) when you
+ * gave any. A custom command never comes from the file, only from you.
+ * `untrusted` means the key itself came from the file.
+ */
+function keyFor(ctx: Context, id: KmsIdentity): { kms: KmsConfig; untrusted: boolean } {
+  const mine = ctx.kms;
+  if (id.provider === "command") {
+    if (mine?.provider !== "command") {
       throw new MiljoError(
-        `${display(ctx.file)} was encrypted with a custom command, but miljo.json now uses ${describeKms(ctx.kms)}`,
-        "temporarily restore the previous kms config and run `mlj export`, then re-import the values with the new one",
+        `${display(ctx.file)} is encrypted with a custom key command`,
+        `give the command with $MILJO_KEY_COMMAND, --provider command --key "<command>", or "kms" in miljo.json`,
       );
     }
-    warn(
-      `${display(ctx.file)} is encrypted with ${describeKms(meta.kms)} but miljo.json says ${describeKms(ctx.kms)}; ` +
-        `\`mlj rotate -e ${ctx.environment}\` re-encrypts it with the new key`,
-    );
-    // Only the key comes from the file; credentials, profiles and endpoints still come from miljo.json.
-    kms = (meta.kms.provider === ctx.kms.provider ? { ...ctx.kms, ...meta.kms } : meta.kms) as KmsConfig;
+    return { kms: mine, untrusted: false };
   }
-  const key = await createProvider(kms, moved).unwrap({ wrapped: meta.wrappedKey, keyVersion: meta.keyVersion }, ctx);
+  if (mine?.provider === id.provider) {
+    const { key: _, ...settings } = mine as Exclude<KmsConfig, CommandKms>;
+    return { kms: { ...settings, ...id } as KmsConfig, untrusted: mine.key !== id.key };
+  }
+  return { kms: id as KmsConfig, untrusted: true };
+}
+
+/** Encrypted env files next to `file`, for offering their key when creating a new one. */
+function siblings(file: string): { path: string; meta: Meta }[] {
+  const dir = dirname(file);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    if (!name.startsWith(".env") || path === file) return [];
+    try {
+      const meta = EnvFile.parse(readFileSync(path, "utf8"), name).meta;
+      return meta ? [{ path, meta }] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** The key for a file that has none yet: yours (flags, $MILJO_KEY_COMMAND, miljo.json), or, if you agree, a neighbour's. */
+async function keyForNewFile(ctx: Context): Promise<{ kms: KmsConfig; untrusted: boolean }> {
+  if (ctx.kms) return { kms: ctx.kms, untrusted: false };
+  const others = siblings(ctx.file).filter((s) => s.meta.kms.provider !== "command");
+  if (others.length && isatty(0) && isatty(2)) {
+    const asker = terminalAsker();
+    try {
+      for (const other of others) {
+        if (await asker.confirm(`${display(ctx.file)} is new. Encrypt it with the same key as ${display(other.path)} (${describeKms(other.meta.kms)})?`, true)) {
+          return keyFor(ctx, other.meta.kms);
+        }
+      }
+    } finally {
+      asker.close();
+    }
+  }
+  const [other] = others;
+  throw new MiljoError(
+    `${display(ctx.file)} is new, so it needs a key: pass --provider and --key, or set "kms" in miljo.json`,
+    other ? `e.g. the same key as ${display(other.path)}: ${formatArgv(["--provider", other.meta.kms.provider, "--key", other.meta.kms.key!])}` : "run `mlj init` to set one up",
+  );
+}
+
+async function unwrapWithKms(ctx: Context, meta: Meta): Promise<Buffer> {
+  const { kms, untrusted } = keyFor(ctx, meta.kms);
+  const key = await createProvider(kms, untrusted).unwrap({ wrapped: meta.wrappedKey, keyVersion: meta.keyVersion }, ctx);
   if (keyId(key) !== meta.keyId) {
     throw new MiljoError(`${display(ctx.file)}: the #miljo header is inconsistent (its keyId does not match its data key)`, "restore the header line from git history");
   }
   return key;
 }
 
-/** A fresh data key, wrapped with the environment's configured KMS. */
-async function newDataKey(ctx: Context): Promise<{ meta: Meta; key: Buffer }> {
+/** A fresh data key, wrapped with `kms`. */
+async function newDataKey(ctx: Context, { kms, untrusted }: { kms: KmsConfig; untrusted: boolean }): Promise<{ meta: Meta; key: Buffer }> {
   const key = randomBytes(32);
-  const { wrapped, keyVersion } = await createProvider(ctx.kms).wrap(key, ctx);
-  return { key, meta: { v: 1, project: ctx.project, environment: ctx.environment, kms: kmsIdentity(ctx.kms), wrappedKey: wrapped, keyVersion, keyId: keyId(key) } };
+  const { wrapped, keyVersion } = await createProvider(kms, untrusted).wrap(key, ctx);
+  return { key, meta: { v: 1, project: ctx.project, name: ctx.name, kms: kmsIdentity(kms), wrappedKey: wrapped, keyVersion, keyId: keyId(key) } };
 }
 
 /** The data key to encrypt with: the file's own, or a new one if the file has no header yet. */
 export async function dataKey(ctx: Context, file: EnvFile): Promise<Buffer> {
   if (file.meta) return unlock(ctx, file);
-  const { meta, key } = await newDataKey(ctx);
+  const { meta, key } = await newDataKey(ctx, await keyForNewFile(ctx));
   file.meta = meta;
   if (gitIgnored(ctx.file)) {
     warn(
@@ -99,7 +150,7 @@ export async function decryptFile(ctx: Context, file: EnvFile): Promise<Record<s
       `${names.join(", ")} in ${display(ctx.file)} ${names.length === 1 ? "was" : "were"} encrypted with data key ${ids.join(", ")}, ` +
         `but the file's header now holds data key ${file.meta!.keyId}`,
       "this happens when git merges a branch that ran `mlj rotate` with a branch that set values. " +
-        `Set ${names.length === 1 ? "it" : "them"} again with \`mlj set NAME -e ${ctx.environment}\` (the old values are on the other branch)`,
+        `Set ${names.length === 1 ? "it" : "them"} again with \`mlj set NAME${fileFlag(ctx)}\` (the old values are on the other branch)`,
     );
   }
 
@@ -111,29 +162,33 @@ export async function decryptFile(ctx: Context, file: EnvFile): Promise<Record<s
     } catch {
       throw new MiljoError(
         `could not decrypt ${name} in ${display(ctx.file)}`,
-        "the value was modified, encrypted with another data key (e.g. a bad merge after `mlj rotate`), or copied from another project/environment",
+        "the value was modified, encrypted with another data key (e.g. a bad merge after `mlj rotate`), or copied from another file or project",
       );
     }
   }
   return out;
 }
 
-/** The environment's values, with the personal overrides file (when configured and present) on top. */
+/** The file's values, with the personal overrides file (when set and present) on top. */
 export async function loadEnv(ctx: Context): Promise<{ values: Record<string, string>; overridden: string[] }> {
   const shared = await decryptFile(ctx, requireEnvFile(ctx));
-  if (!ctx.localOverrides || !existsSync(ctx.localOverrides)) return { values: shared, overridden: [] };
+  if (!ctx.local || !existsSync(ctx.local)) return { values: shared, overridden: [] };
   // Plaintext and personal: it must never be committed.
-  if (gitIgnored(ctx.localOverrides) === false) {
-    warn(`${display(ctx.localOverrides)} holds personal plaintext overrides but is not git-ignored; add it to .gitignore`);
+  if (gitIgnored(ctx.local) === false) {
+    warn(`${display(ctx.local)} holds personal plaintext overrides but is not git-ignored; add it to .gitignore`);
   }
-  const local = parseDotenv(readFileSync(ctx.localOverrides, "utf8"));
+  const local = parseDotenv(readFileSync(ctx.local, "utf8"));
   return { values: { ...shared, ...local }, overridden: Object.keys(local) };
 }
 
-/** Re-encrypt everything with a new data key wrapped by the configured KMS. Plaintext values stay plaintext. Returns how many were re-encrypted. */
-export async function rotateFile(ctx: Context, file: EnvFile): Promise<number> {
+/**
+ * Re-encrypt everything with a new data key, wrapped with the file's own key,
+ * or with `kms` to move it to another key. Plaintext values stay plaintext.
+ * Returns how many were re-encrypted.
+ */
+export async function rotateFile(ctx: Context, file: EnvFile, kms?: KmsConfig): Promise<number> {
   const values = await decryptFile(ctx, file);
-  const { meta, key } = await newDataKey(ctx);
+  const { meta, key } = await newDataKey(ctx, kms ? { kms, untrusted: false } : keyFor(ctx, file.meta!.kms));
   const encrypted = [...file.vars()].filter(([, value]) => isEncrypted(value));
   for (const [name] of encrypted) file.set(name, encryptValue(ctx, key, name, values[name]!));
   file.meta = meta;

@@ -19,7 +19,7 @@ export function awsProvider(cfg: AwsKms): Provider {
   const url = new URL(cfg.endpoint ?? process.env.AWS_ENDPOINT_URL_KMS ?? `https://kms.${region}.amazonaws.com${region.startsWith("cn-") ? ".cn" : ""}/`);
 
   async function call(action: "Encrypt" | "Decrypt", ctx: Context, body: object) {
-    const payload = JSON.stringify({ KeyId: cfg.key, EncryptionContext: { "miljo-project": ctx.project, "miljo-environment": ctx.environment }, ...body });
+    const payload = JSON.stringify({ KeyId: cfg.key, EncryptionContext: { "miljo-project": ctx.project, "miljo-name": ctx.name }, ...body });
     const headers = signV4({
       method: "POST",
       url,

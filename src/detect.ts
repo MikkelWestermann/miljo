@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { basename, delimiter, join } from "node:path";
+import { delimiter, join } from "node:path";
+import { detectProject } from "./config";
 import { parseDotenv } from "./envfile";
 
 /** What the setup wizard knows about the project before asking anything. */
@@ -114,7 +115,7 @@ export function detect(cwd: string): Detection {
 
   return {
     cwd,
-    projectName: (typeof pkg?.name === "string" ? pkg.name.replace(/^@/, "").replace(/\//g, "-") : "") || basename(cwd),
+    projectName: detectProject(cwd),
     framework: FRAMEWORKS.find((f) => f.deps.some((d) => deps.has(d))),
     packageManager:
       has("bun.lock") || has("bun.lockb") ? "bun"

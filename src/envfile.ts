@@ -1,15 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
-import type { Context } from "./config";
+import { dirname, join } from "node:path";
+import { DEFAULT_FILE, type Context } from "./config";
 import { MiljoError } from "./errors";
 import type { KmsIdentity } from "./providers";
 import { display } from "./ui";
 
 /**
- * An environment file is an ordinary .env file:
+ * An env file is an ordinary .env file:
  *
  *   #miljo encrypted env · names are readable, values need KMS access · edit with `mlj set`
- *   #miljo {"v":1,"project":"acme-web","environment":"staging","kms":{…},"wrappedKey":"…","keyId":"3f9a07c2"}
+ *   #miljo {"v":1,"project":"acme-web","name":"staging","kms":{…},"wrappedKey":"…","keyId":"3f9a07c2"}
  *   # Database
  *   DATABASE_URL=encrypted:3f9a07c2:5HKVBNnqzoRNL2TmMdhVc…
  *   PORT=3000
@@ -26,7 +26,8 @@ import { display } from "./ui";
 export interface Meta {
   v: 1;
   project: string;
-  environment: string;
+  /** Label the values are bound to (from the file name when it was created), so ciphertext can't move between files. */
+  name: string;
   kms: KmsIdentity;
   wrappedKey: string;
   /** Exact key version used to wrap, when the provider needs it to unwrap (Azure). */
@@ -90,22 +91,22 @@ export class EnvFile {
   }
 }
 
+/** ` -f <file>` when the file isn't the default, for commands suggested in messages. */
+export function fileFlag(ctx: Context): string {
+  return ctx.file === join(ctx.root, DEFAULT_FILE) ? "" : ` -f ${display(ctx.file)}`;
+}
+
 export function readEnvFile(ctx: Context): EnvFile | undefined {
   if (!existsSync(ctx.file)) return undefined;
-  const file = EnvFile.parse(readFileSync(ctx.file, "utf8"), display(ctx.file));
-  // The expected identity comes from miljo.json + the CLI, never from the file itself.
-  if (file.meta && (file.meta.project !== ctx.project || file.meta.environment !== ctx.environment)) {
-    throw new MiljoError(`${display(ctx.file)} belongs to ${file.meta.project}/${file.meta.environment}, but miljo.json selects ${ctx.project}/${ctx.environment}`);
-  }
-  return file;
+  return EnvFile.parse(readFileSync(ctx.file, "utf8"), display(ctx.file));
 }
 
 export function requireEnvFile(ctx: Context): EnvFile {
   const file = readEnvFile(ctx);
   if (file) return file;
   throw new MiljoError(
-    `no env file for "${ctx.environment}" yet (${display(ctx.file)})`,
-    `add values with \`mlj set NAME -e ${ctx.environment}\` or \`mlj import .env.local -e ${ctx.environment}\``,
+    `${display(ctx.file)} doesn't exist yet`,
+    `add values with \`mlj set NAME${fileFlag(ctx)}\` or \`mlj import .env.local${fileFlag(ctx)}\`, or pick another file with -f`,
   );
 }
 
@@ -114,11 +115,12 @@ export function writeEnvFile(ctx: Context, file: EnvFile): void {
   writeFileSync(ctx.file, file.serialize());
 }
 
-/** Fields the header may name per provider. Commands, profiles and endpoints only ever come from miljo.json. */
+/** Fields the header may name per provider. Commands, profiles and endpoints never come from an env file. */
 const HEADER_KMS_FIELDS = new Map([
   ["aws", ["provider", "key", "region"]],
   ["gcp", ["provider", "key"]],
   ["azure", ["provider", "key"]],
+  ["1password", ["provider", "key"]],
   ["command", ["provider"]],
 ]);
 
@@ -131,18 +133,18 @@ function parseMeta(json: string, where: string): Meta {
   } catch (err) {
     throw malformed((err as Error).message);
   }
-  const { v, project, environment, kms, wrappedKey, keyVersion, keyId } = meta ?? {};
-  if (v !== 1 || [project, environment, wrappedKey, keyId].some((s) => typeof s !== "string") || !["string", "undefined"].includes(typeof keyVersion)) {
-    throw malformed("expected v, project, environment, wrappedKey and keyId");
+  const { v, project, name, kms, wrappedKey, keyVersion, keyId } = meta ?? {};
+  if (v !== 1 || [project, name, wrappedKey, keyId].some((s) => typeof s !== "string") || !["string", "undefined"].includes(typeof keyVersion)) {
+    throw malformed("expected v, project, name, wrappedKey and keyId");
   }
   const allowed = HEADER_KMS_FIELDS.get(kms?.provider);
   if (!allowed) throw malformed(`unknown provider ${JSON.stringify(kms?.provider)}`);
   for (const [field, value] of Object.entries(kms)) {
-    if (!allowed.includes(field)) throw malformed(`unexpected field "kms.${field}" (commands and endpoints only come from miljo.json)`);
+    if (!allowed.includes(field)) throw malformed(`unexpected field "kms.${field}" (commands and endpoints never come from an env file)`);
     if (typeof value !== "string" || !value) throw malformed(`"kms.${field}" must be a non-empty string`);
   }
   if (allowed.includes("key") && !kms.key) throw malformed(`"kms.key" is required for provider "${kms.provider}"`);
-  return { v, project, environment, kms, wrappedKey, keyVersion, keyId };
+  return { v, project, name, kms, wrappedKey, keyVersion, keyId };
 }
 
 const ASSIGN = /^\s*(?:export\s+)?([\w.-]+)\s*=\s*(.*)$/;

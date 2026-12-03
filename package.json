@@ -1,6 +1,6 @@
 {
   "name": "mlj-cli",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Share your dev environment through git, encrypted with the KMS you already have. `mlj next dev`.",
   "type": "module",
   "repository": {
