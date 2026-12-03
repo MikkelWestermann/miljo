@@ -1,6 +1,6 @@
 # miljo relay
 
-The mailbox `mlj pair` and `mlj grant` use to hand an environment's data key to another machine. It's a Cloudflare Worker with one Durable Object per mailbox, and it runs on the Workers free plan.
+The mailbox `mlj pair` and `mlj grant` use to hand an env file's data key to another machine. It's a Cloudflare Worker with one Durable Object per mailbox, and it runs on the Workers free plan.
 
 The relay never sees anything readable. `mlj grant` seals the data key to the receiving machine's public key before sending it, and the relay only stores that sealed blob, for at most 10 minutes. Running your own relay is about availability and control, not secrecy.
 

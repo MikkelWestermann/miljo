@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { decodeCode, sendGrant } from "../src/pairing";
@@ -104,17 +104,17 @@ describe("pairing", () => {
     // No `mlj pair`: the run itself prints the grant command (no terminal, so it exits instead of waiting).
     const first = await mlj(repo, PRINT, box.env);
     expect(first.code).toBe(1);
-    expect(first.stderr).toContain("can't decrypt demo/dev yet");
-    expect(first.stderr).toContain("waiting for access to demo/dev");
+    expect(first.stderr).toContain("can't decrypt .env.dev yet");
+    expect(first.stderr).toContain("waiting for access to .env.dev");
     const code = grantCommand(first.stderr)!;
-    expect(decodeCode(code)).toMatchObject({ project: "demo", environment: "dev" });
+    expect(decodeCode(code)).toMatchObject({ project: "demo", name: "dev", file: ".env.dev" });
 
     // Running again before the grant shows the same code instead of starting over.
     expect(grantCommand((await mlj(repo, PRINT, box.env)).stderr)).toBe(code);
 
     const grant = await mlj(repo, ["grant", code, "--yes"], laptop.env);
     expect(grant.code).toBe(0);
-    expect(grant.stderr).toContain("can now decrypt demo/dev");
+    expect(grant.stderr).toContain("can now decrypt .env.dev");
 
     const run = await mlj(repo, PRINT, box.env);
     expect(run).toMatchObject({ code: 0, stdout: "postgres://dev|abc" });
@@ -125,7 +125,7 @@ describe("pairing", () => {
     cpSync(repo, worktree, { recursive: true });
     const before = relayCalls.length;
     expect(await mlj(worktree, PRINT, box.env)).toMatchObject({ code: 0, stdout: "postgres://dev|abc" });
-    expect((await mlj(worktree, ["envs", "--check"], box.env)).stdout).toContain("yes");
+    expect((await mlj(worktree, ["ls"], box.env)).stderr).toContain("this machine is paired for it");
     expect(relayCalls.length).toBe(before);
 
     // The box can also edit values: it has the data key, and editing doesn't need the KMS.
@@ -143,22 +143,17 @@ describe("pairing", () => {
     expect(await mlj(repo, PRINT, box.env)).toMatchObject({ code: 0, stdout: "postgres://dev|abc" });
   });
 
-  test("no pairing offer from envs --check, in CI, or without a relay", async () => {
+  test("no pairing offer in CI or without a relay", async () => {
     const { repo, box } = await setup();
-    const check = await mlj(repo, ["envs", "--check"], box.env);
-    expect(check.stdout).toContain("no:");
-    expect(check.stderr).not.toContain("mlj grant");
-    expect(readdirSync(box.home)).toEqual([]);
-
     const ci = await mlj(repo, PRINT, { ...box.env, CI: "true" });
     expect(ci.code).toBe(1);
     expect(ci.stderr).not.toContain("mlj grant");
-    expect(ci.stderr).toContain("mlj pair -e dev");
+    expect(ci.stderr).toContain("pair this machine: `mlj pair`");
 
     writeFileSync(join(repo, "miljo.json"), JSON.stringify(config));
     const noRelay = await mlj(repo, PRINT, box.env);
     expect(noRelay.stderr).not.toContain("mlj grant");
-    expect(noRelay.stderr).toContain("mlj pair -e dev");
+    expect(noRelay.stderr).toContain("needs a relay");
   });
 
   test("mlj rotate cuts a paired machine off", async () => {
@@ -202,7 +197,8 @@ describe("pairing", () => {
 
     const other = tmp("miljo-other-");
     writeFileSync(join(other, "miljo.json"), JSON.stringify({ ...config, project: "other" }));
-    expect((await mlj(other, ["grant", code, "--yes"], laptop.env)).stderr).toContain('this code is for project "demo"');
+    await mlj(other, ["set", "A=1"], laptop.env);
+    expect((await mlj(other, ["grant", code, "--yes"], laptop.env)).stderr).toContain("this code is for demo's .env.dev");
 
     // The laptop's file moved on (rotated) since the box made its code.
     const rotated = tmp("miljo-rotated-");
@@ -233,7 +229,7 @@ describe("pairing", () => {
     writeFileSync(join(repo, "miljo.json"), JSON.stringify(config));
     const laptop = machine(true);
     const box = machine(false);
-    expect((await mlj(repo, ["pair"], box.env)).stderr).toContain("no env file");
+    expect((await mlj(repo, ["pair"], box.env)).stderr).toContain(".env.dev doesn't exist yet");
     await mlj(repo, ["set", "API_KEY=abc"], laptop.env);
     expect((await mlj(repo, ["pair"], box.env)).stderr).toContain("no relay configured");
     expect((await mlj(repo, ["pair", "--relay", "http://example.com"], box.env)).stderr).toContain("must use https");

@@ -165,13 +165,15 @@ describe("custom command provider", () => {
     expect(swapped.stderr).toContain("could not decrypt API_KEY");
   });
 
-  test("a file copied from another environment is rejected", async () => {
-    const dir = project({ ...config, environments: { prod: {} } });
+  test("a value copied into another file doesn't decrypt", async () => {
+    const dir = project(config);
     await mlj(dir, ["set", "API_KEY=dev-value"], { env });
-    writeFileSync(envFile(dir, "prod"), readFileSync(envFile(dir)));
-    const res = await mlj(dir, ["-e", "prod", "printenv", "API_KEY"], { env });
+    await mlj(dir, ["set", "-f", ".env.prod", "OTHER=x"], { env });
+    const devLine = readFileSync(envFile(dir), "utf8").split("\n").find((l) => l.startsWith("API_KEY="))!;
+    writeFileSync(envFile(dir, "prod"), `${readFileSync(envFile(dir, "prod"), "utf8")}${devLine}\n`);
+    const res = await mlj(dir, ["-f", ".env.prod", "printenv", "API_KEY"], { env });
     expect(res.code).toBe(1);
-    expect(res.stderr).toContain("belongs to demo/dev");
+    expect(res.stdout).toBe("");
   });
 
   test("import and rotate", async () => {
@@ -225,7 +227,7 @@ describe("cloud providers (fake endpoints)", () => {
     const set = await mlj(dir, ["set", "API_KEY=from-aws"], { env });
     expect(set.stderr).not.toContain("miljo:");
     expect(set.code).toBe(0);
-    expect(decode(readEnv(dir).meta.wrappedKey).c).toEqual({ "miljo-project": "demo", "miljo-environment": "dev" });
+    expect(decode(readEnv(dir).meta.wrappedKey).c).toEqual({ "miljo-project": "demo", "miljo-name": "dev" });
     expect((await mlj(dir, ["printenv", "API_KEY"], { env })).stdout).toBe("from-aws\n");
 
     const badCreds = await mlj(dir, ["printenv", "API_KEY"], { env: { ...env, AWS_SECRET_ACCESS_KEY: "wrong" } });
@@ -274,41 +276,40 @@ describe("cloud providers (fake endpoints)", () => {
     const dir = project({ project: "demo", kms: { provider: "aws", key: "arn:aws:kms:eu-west-1:111122223333:key/abc" } });
     await mlj(dir, ["set", "API_KEY=migrated"], { env });
 
-    // miljo.json switches to another key: the file is still unlocked with the key it records, with a warning.
+    // The file's header decides its key: changing miljo.json's key doesn't affect an existing file.
     writeFileSync(join(dir, "miljo.json"), JSON.stringify({ project: "demo", kms: { provider: "command", keyCommand: "printenv TEAM_SECRET" } }));
-    const warned = await mlj(dir, ["printenv", "API_KEY"], { env });
-    expect(warned.stdout).toBe("migrated\n");
-    expect(warned.stderr).toContain("`mlj rotate -e dev` re-encrypts it with the new key");
+    expect(await mlj(dir, ["printenv", "API_KEY"], { env })).toMatchObject({ code: 0, stdout: "migrated\n" });
 
-    expect((await mlj(dir, ["rotate"], { env })).code).toBe(0);
+    // rotate --provider/--key moves it.
+    expect((await mlj(dir, ["rotate", "--provider", "command", "--key", "printenv TEAM_SECRET"], { env })).code).toBe(0);
     expect(readEnv(dir).meta.kms).toEqual({ provider: "command" });
-    // No AWS access needed any more.
-    const after = await mlj(dir, ["printenv", "API_KEY"], { env: { TEAM_SECRET: "s" } });
-    expect(after).toMatchObject({ code: 0, stdout: "migrated\n" });
-    expect(after.stderr).not.toContain("warning");
+    // No AWS access needed any more; the command comes from miljo.json (never from the file).
+    expect(await mlj(dir, ["printenv", "API_KEY"], { env: { TEAM_SECRET: "s" } })).toMatchObject({ code: 0, stdout: "migrated\n" });
+    rmSync(join(dir, "miljo.json"));
+    const noCommand = await mlj(dir, ["printenv", "API_KEY"], { env: { TEAM_SECRET: "s" } });
+    expect(noCommand.code).toBe(1);
+    expect(noCommand.stderr).toContain("encrypted with a custom key command");
+    expect(await mlj(dir, ["printenv", "API_KEY"], { env: { TEAM_SECRET: "s", MILJO_KEY_COMMAND: "printenv TEAM_SECRET" } })).toMatchObject({ code: 0, stdout: "migrated\n" });
   });
 });
 
-describe("environments", () => {
-  // Two keys: everyone has the dev secret, only some people have the staging one.
-  const config = {
-    project: "demo",
-    kms: { provider: "command", keyCommand: "printenv DEV_SECRET" },
-    environments: {
-      staging: { kms: { provider: "command", keyCommand: "printenv STAGING_SECRET" } },
-      local: {},
-    },
-  };
-  const everyone = { DEV_SECRET: "d" };
-  const maintainer = { DEV_SECRET: "d", STAGING_SECRET: "s" };
+describe("files", () => {
+  // .env.dev uses a key command everyone has; .env.staging a 1Password item only some people can read.
+  const config = { project: "demo", kms: { provider: "command", keyCommand: "printenv DEV_SECRET" } };
+  const op = fakeClis({ op: `[ "$1" = read ] && [ -n "$STAGING_SECRET" ] && printf '%s\\n' "$STAGING_SECRET" || { echo "[ERROR] not signed in" >&2; exit 1; }` });
+  dirs.push(op.bin);
+  const PATH = `${op.bin}:${process.env.PATH}`;
+  const everyone = { PATH, DEV_SECRET: "d" };
+  const maintainer = { PATH, DEV_SECRET: "d", STAGING_SECRET: "a-long-random-staging-secret" };
+  const STAGING_KEY = ["--provider", "1password", "--key", "op://Eng/miljo staging/password"];
 
   test("encrypt a plaintext .env file in place, keeping comments and order", async () => {
     const dir = project(config);
     writeFileSync(envFile(dir, "staging"), "# Database\nDATABASE_URL=postgres://staging\n\n# Config\nexport API_KEY='k 1'\n");
-    expect((await mlj(dir, ["-e", "staging", "ls"])).stdout).toContain("(plaintext)");
+    expect((await mlj(dir, ["-f", ".env.staging", "ls"])).stdout).toContain("(plaintext)");
 
-    const res = await mlj(dir, ["encrypt", "-e", "staging"], { env: maintainer });
-    expect(res.stderr).toContain("encrypted 2 values in .env.staging");
+    const res = await mlj(dir, ["encrypt", "-f", ".env.staging", ...STAGING_KEY], { env: maintainer });
+    expect(res.stderr).toContain("encrypted 2 values in .env.staging (1password op://Eng/miljo staging/password)");
     const text = readFileSync(envFile(dir, "staging"), "utf8");
     expect(text).not.toContain("postgres://staging");
     expect(text.split("\n").slice(2)).toEqual([
@@ -319,12 +320,12 @@ describe("environments", () => {
       expect.stringMatching(/^API_KEY=encrypted:/),
       "",
     ]);
-    expect((await mlj(dir, ["-e", "staging", ...PRINT], { env: maintainer })).stdout).toBe("postgres://staging|k 1");
+    expect((await mlj(dir, ["-f", ".env.staging", ...PRINT], { env: maintainer })).stdout).toBe("postgres://staging|k 1");
 
     // A plaintext line added by hand later is injected as-is, and `mlj encrypt` picks it up.
     writeFileSync(envFile(dir, "staging"), `${text}PORT=3000\n`);
-    expect((await mlj(dir, ["-e", "staging", "printenv", "PORT"], { env: maintainer })).stdout).toBe("3000\n");
-    expect((await mlj(dir, ["encrypt", "-e", "staging"], { env: maintainer })).stderr).toContain("encrypted 1 value");
+    expect((await mlj(dir, ["-f", ".env.staging", "printenv", "PORT"], { env: maintainer })).stdout).toBe("3000\n");
+    expect((await mlj(dir, ["encrypt", "-f", ".env.staging"], { env: maintainer })).stderr).toContain("encrypted 1 value");
     expect(readEnv(dir, "staging").vars.PORT).toStartWith("encrypted:");
   });
 
@@ -336,52 +337,54 @@ describe("environments", () => {
     expect((await mlj(dir, ["printenv", "GREETING"])).stdout).toBe("hello world\n");
   });
 
-  test("each environment can have its own key", async () => {
+  test("each file has its own key, named in its header", async () => {
     const dir = project(config);
     await mlj(dir, ["set", "API_KEY=dev"], { env: maintainer });
-    await mlj(dir, ["set", "-e", "staging", "API_KEY=staging"], { env: maintainer });
+    await mlj(dir, ["set", "-f", ".env.staging", ...STAGING_KEY, "API_KEY=staging"], { env: maintainer });
+    expect(readEnv(dir, "staging").meta.kms).toEqual({ provider: "1password", key: "op://Eng/miljo staging/password" });
 
     expect((await mlj(dir, ["printenv", "API_KEY"], { env: everyone })).stdout).toBe("dev\n");
+    // No flags needed for staging's key: its header names it.
     expect((await mlj(dir, ["-f", ".env.staging", "printenv", "API_KEY"], { env: maintainer })).stdout).toBe("staging\n");
-    expect((await mlj(dir, ["printenv", "API_KEY"], { env: { ...maintainer, MILJO_ENV: "staging" } })).stdout).toBe("staging\n");
-    const denied = await mlj(dir, ["-e", "staging", "sh", "-c", "echo LAUNCHED"], { env: everyone });
+    expect((await mlj(dir, ["printenv", "API_KEY"], { env: { ...maintainer, MILJO_FILE: ".env.staging" } })).stdout).toBe("staging\n");
+    const denied = await mlj(dir, ["-f", ".env.staging", "sh", "-c", "echo LAUNCHED"], { env: everyone });
     expect(denied.code).toBe(1);
     expect(denied.stdout).toBe("");
+    expect(denied.stderr).toContain("not signed in");
 
-    const table = (await mlj(dir, ["envs", "--check"], { env: everyone })).stdout;
-    expect(table).toMatch(/\*\s+dev\s+\.env\.dev\s+command `printenv DEV_SECRET` \(same key as local\)\s+1\s+yes/);
-    expect(table).toMatch(/staging\s+\.env\.staging\s+command `printenv STAGING_SECRET`\s+1\s+no: /);
-    expect(table).toMatch(/local\s+\.env\.local\s+.*not created/);
+    expect((await mlj(dir, ["-f", ".env.staging", "ls"], { env: everyone })).stderr).toContain(".env.staging: 1password op://Eng/miljo staging/password");
   });
 
-  test("unknown environments are refused instead of falling back to the default key", async () => {
-    const dir = project(config);
-    const res = await mlj(dir, ["set", "-e", "prod", "API_KEY=x"], { env: maintainer });
-    expect(res.code).toBe(1);
-    expect(res.stderr).toContain('unknown environment "prod"');
-    expect(res.stderr).toContain("mlj envs add prod");
+  test("works without miljo.json: the header is all it needs", async () => {
+    const dir = project({});
+    rmSync(join(dir, "miljo.json"));
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@acme/web" }));
 
-    const unknownFile = await mlj(dir, ["-f", ".env.prod", "true"]);
-    expect(unknownFile.stderr).toContain(".env.prod is not an environment");
+    const init = await mlj(dir, ["init", ...STAGING_KEY], { env: maintainer });
+    expect(init.code).toBe(0);
+    expect(readEnv(dir).meta).toMatchObject({ project: "acme-web", name: "dev", kms: { provider: "1password" } });
+    expect(existsSync(join(dir, "miljo.json"))).toBe(false);
+
+    expect((await mlj(dir, ["set", "API_KEY=zero-config"], { env: maintainer })).code).toBe(0);
+    expect((await mlj(dir, ["printenv", "API_KEY"], { env: maintainer })).stdout).toBe("zero-config\n");
   });
 
-  test("envs add writes miljo.json", async () => {
-    const dir = project(config);
-    expect((await mlj(dir, ["envs", "add", "prod", "--provider", "command", "--key", "printenv PROD_SECRET"])).code).toBe(0);
-    const shared = await mlj(dir, ["envs", "add", "preview", "-f", "env/preview.env"]);
-    expect(shared.stderr).toContain("shares the default key");
-    const written = JSON.parse(readFileSync(join(dir, "miljo.json"), "utf8"));
-    expect(written.environments.prod).toEqual({ kms: { provider: "command", keyCommand: "printenv PROD_SECRET" } });
-    expect(written.environments.preview).toEqual({ file: "env/preview.env" });
+  test("a new file needs a key, and suggests the one next to it", async () => {
+    const dir = project({});
+    rmSync(join(dir, "miljo.json"));
+    const none = await mlj(dir, ["set", "API_KEY=x"], { env: maintainer });
+    expect(none.code).toBe(1);
+    expect(none.stderr).toContain(".env.dev is new, so it needs a key");
 
-    await mlj(dir, ["set", "-e", "preview", "A=1"], { env: everyone });
-    expect((await mlj(dir, ["-f", "env/preview.env", "printenv", "A"], { env: everyone })).stdout).toBe("1\n");
+    await mlj(dir, ["set", ...STAGING_KEY, "API_KEY=x"], { env: maintainer });
+    const next = await mlj(dir, ["set", "-f", ".env.test", "API_KEY=y"], { env: maintainer });
+    expect(next.code).toBe(1);
+    expect(next.stderr).toContain("the same key as .env.dev: --provider 1password --key 'op://Eng/miljo staging/password'");
   });
 
-  test("local overrides are opt-in, per environment, and below the shell", async () => {
-    const dir = project({ ...config, environments: { ...config.environments, dev: { localOverrides: ".env.local" } } });
-    await mlj(dir, ["set", "DATABASE_URL=shared-db", "API_KEY=shared-key"], { env: maintainer });
-    await mlj(dir, ["set", "-e", "staging", "DATABASE_URL=staging-db"], { env: maintainer });
+  test("local overrides are opt-in and below the shell", async () => {
+    const dir = project({ ...config, local: ".env.local" });
+    await mlj(dir, ["set", "DATABASE_URL=shared-db", "API_KEY=shared-key"], { env: everyone });
     writeFileSync(join(dir, ".env.local"), "DATABASE_URL=my-db\nMY_FLAG=on\n");
 
     const res = await mlj(dir, ["sh", "-c", 'printf "%s|%s|%s" "$DATABASE_URL" "$API_KEY" "$MY_FLAG"'], { env: everyone });
@@ -390,8 +393,6 @@ describe("environments", () => {
 
     // Exports in the shell still win over both files.
     expect((await mlj(dir, ["printenv", "DATABASE_URL"], { env: { ...everyone, DATABASE_URL: "shell-db" } })).stdout).toBe("shell-db\n");
-    // Not configured for staging, so staging is untouched by .env.local.
-    expect((await mlj(dir, ["-e", "staging", "printenv", "DATABASE_URL"], { env: maintainer })).stdout).toBe("staging-db\n");
     // `get` shows the shared value; `export` shows what the app gets.
     expect((await mlj(dir, ["get", "DATABASE_URL"], { env: everyone })).stdout).toBe("shared-db\n");
     expect((await mlj(dir, ["export"], { env: everyone })).stdout).toContain("DATABASE_URL=my-db");
@@ -399,9 +400,14 @@ describe("environments", () => {
     // A missing overrides file is fine (most teammates won't have one).
     rmSync(join(dir, ".env.local"));
     expect((await mlj(dir, ["printenv", "DATABASE_URL"], { env: everyone })).stdout).toBe("shared-db\n");
+
+    // Also per command, with --local or $MILJO_LOCAL.
+    writeFileSync(join(dir, ".env.mine"), "DATABASE_URL=mine\n");
+    expect((await mlj(dir, ["--local", ".env.mine", "printenv", "DATABASE_URL"], { env: everyone })).stdout).toBe("mine\n");
+    expect((await mlj(dir, ["printenv", "DATABASE_URL"], { env: { ...everyone, MILJO_LOCAL: ".env.mine" } })).stdout).toBe("mine\n");
   });
 
-  test("without localOverrides, .env.local is left to the framework", async () => {
+  test("without local overrides, .env.local is left to the framework", async () => {
     const dir = project(config);
     await mlj(dir, ["set", "DATABASE_URL=shared-db"], { env: everyone });
     writeFileSync(join(dir, ".env.local"), "DATABASE_URL=my-db\n");
@@ -409,7 +415,7 @@ describe("environments", () => {
   });
 
   test("warns when the overrides file could be committed", async () => {
-    const dir = project({ ...config, environments: { dev: { localOverrides: ".env.local" } } });
+    const dir = project({ ...config, local: ".env.local" });
     Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
     await mlj(dir, ["set", "A=1"], { env: everyone });
     writeFileSync(join(dir, ".env.local"), "A=2\n");
@@ -446,7 +452,7 @@ describe("tampered, merged and older env files", () => {
     const marker = join(dir, "PWNED");
     editHeader(dir, (meta) => (meta.kms.credentialsCommand = `touch '${marker}'; echo '{}'`));
 
-    for (const args of [["printenv", "API_KEY"], ["envs", "--check"], ["get", "API_KEY"], ["set", "B=1"]]) {
+    for (const args of [["printenv", "API_KEY"], ["ls"], ["get", "API_KEY"], ["set", "B=1"]]) {
       const res = await mlj(dir, args, { env: awsEnv });
       expect(res.stderr + res.stdout).toContain('unexpected field "kms.credentialsCommand"');
       expect(res.stdout).not.toContain("secret");
@@ -460,14 +466,12 @@ describe("tampered, merged and older env files", () => {
     expect((await mlj(dir, ["printenv", "API_KEY"], { env: awsEnv })).stderr).toContain('unexpected field "kms.endpoint"');
   });
 
-  test("a file sealed with a previous key is unlocked with miljo.json's credentials and endpoint", async () => {
+  test("the header picks the key; your settings for that provider still apply", async () => {
     const dir = awsProject();
-    await mlj(dir, ["set", "API_KEY=before-switch"], { env: awsEnv });
-    // miljo.json moves to a new key; the file still names the old one. Only the endpoint in miljo.json reaches the fake KMS.
+    await mlj(dir, ["set", "API_KEY=sealed-with-abc"], { env: awsEnv });
+    // miljo.json names another key; the file keeps its own. Only the endpoint in miljo.json reaches the fake KMS.
     writeFileSync(join(dir, "miljo.json"), JSON.stringify({ project: "demo", kms: { provider: "aws", key: "arn:aws:kms:eu-west-1:111122223333:key/new", endpoint: `${server.url}aws/` } }));
-    const res = await mlj(dir, ["printenv", "API_KEY"], { env: awsEnv });
-    expect(res.stdout).toBe("before-switch\n");
-    expect(res.stderr).toContain("is encrypted with aws arn:aws:kms:eu-west-1:111122223333:key/abc but miljo.json says aws arn:aws:kms:eu-west-1:111122223333:key/new");
+    expect(await mlj(dir, ["printenv", "API_KEY"], { env: awsEnv })).toMatchObject({ code: 0, stdout: "sealed-with-abc\n" });
   });
 
   test("writing to a file whose header is missing is refused instead of starting a new key", async () => {
@@ -506,77 +510,5 @@ describe("tampered, merged and older env files", () => {
 
     await mlj(dir, ["set", "B=2"], { env });
     expect((await mlj(dir, ["sh", "-c", 'printf "%s|%s|%s" "$A" "$B" "$PORT"'], { env })).stdout).toBe("1|2|3000");
-  });
-});
-
-describe("envs add --new-key", () => {
-  test("gcp: creates a key in the same key ring and uses it for that environment only", async () => {
-    const fake = fakeClis({
-      gcloud: `case "$*" in
-  "kms keyrings create "*) echo "ERROR: ALREADY_EXISTS: KeyRing r already exists" >&2; exit 1 ;;
-  "kms keys create "*) ;;
-  *) exit 1 ;;
-esac`,
-    });
-    dirs.push(fake.bin);
-    const endpoint = `${server.url}gcp`;
-    const dir = project({ project: "demo", kms: { provider: "gcp", key: "projects/p/locations/global/keyRings/r/cryptoKeys/dev", endpoint } });
-    const env = { PATH: `${fake.bin}:${process.env.PATH}`, GOOGLE_OAUTH_ACCESS_TOKEN: "gcp-token" };
-
-    const add = await mlj(dir, ["envs", "add", "prod", "--new-key"], { env });
-    expect(add.code).toBe(0);
-    expect(add.stderr).toContain("roles/cloudkms.cryptoKeyEncrypterDecrypter");
-    // The key ring already exists, which is fine.
-    expect(fake.calls()).toEqual([
-      "gcloud kms keyrings create r --location global --project p --quiet",
-      "gcloud kms keys create demo-prod --keyring r --location global --project p --purpose encryption --quiet",
-    ]);
-    const config = JSON.parse(readFileSync(join(dir, "miljo.json"), "utf8"));
-    expect(config.environments.prod.kms).toEqual({ provider: "gcp", key: "projects/p/locations/global/keyRings/r/cryptoKeys/demo-prod", endpoint });
-
-    expect((await mlj(dir, ["set", "API_KEY=prod-secret", "-e", "prod"], { env })).code).toBe(0);
-    expect(calls).toContain("POST /gcp/v1/projects/p/locations/global/keyRings/r/cryptoKeys/demo-prod:encrypt");
-    expect((await mlj(dir, ["-e", "prod", "printenv", "API_KEY"], { env })).stdout).toBe("prod-secret\n");
-  });
-
-  test("aws: a failed alias doesn't stop the key from being used", async () => {
-    const fake = fakeClis({
-      aws: `case "$*" in
-  "kms create-key "*) echo "arn:aws:kms:eu-west-1:111122223333:key/new-1" ;;
-  *) echo "An error occurred (AlreadyExistsException)" >&2; exit 254 ;;
-esac`,
-    });
-    dirs.push(fake.bin);
-    const endpoint = `${server.url}aws/`;
-    const dir = project({ project: "demo", kms: { provider: "aws", key: "arn:aws:kms:eu-west-1:111122223333:key/abc", endpoint } });
-    const env = {
-      PATH: `${fake.bin}:${process.env.PATH}`,
-      AWS_ACCESS_KEY_ID: AWS_CREDS.accessKeyId,
-      AWS_SECRET_ACCESS_KEY: AWS_CREDS.secretAccessKey,
-      AWS_SESSION_TOKEN: AWS_CREDS.sessionToken,
-    };
-    const add = await mlj(dir, ["envs", "add", "prod", "--new-key"], { env });
-    expect(add.code).toBe(0);
-    expect(add.stderr).toContain("could not create the alias");
-    expect(fake.calls()[0]).toBe(`aws kms create-key --endpoint-url ${endpoint} --region eu-west-1 --description miljo: demo prod environment --query KeyMetadata.Arn --output text`);
-    expect(fake.calls()[1]).toContain("--alias-name alias/miljo/demo/prod --target-key-id arn:aws:kms:eu-west-1:111122223333:key/new-1");
-    expect(JSON.parse(readFileSync(join(dir, "miljo.json"), "utf8")).environments.prod.kms.key).toBe("arn:aws:kms:eu-west-1:111122223333:key/new-1");
-    expect((await mlj(dir, ["set", "API_KEY=x", "-e", "prod"], { env })).code).toBe(0);
-    expect(readEnv(dir, "prod").meta.kms).toEqual({ provider: "aws", key: "arn:aws:kms:eu-west-1:111122223333:key/new-1" });
-  });
-
-  test("refuses before running anything when it can't or shouldn't create a key", async () => {
-    const fake = fakeClis({ op: "exit 1" });
-    dirs.push(fake.bin);
-    const env = { PATH: `${fake.bin}:${process.env.PATH}` };
-
-    const custom = project({ project: "demo", kms: { provider: "command", keyCommand: "printenv TEAM_SECRET" } });
-    const res = await mlj(custom, ["envs", "add", "prod", "--new-key"], { env });
-    expect(res.code).toBe(1);
-    expect(res.stderr).toContain("--new-key creates the key next to the top-level key in miljo.json");
-
-    const op = project({ project: "demo", kms: { provider: "command", keyCommand: 'op read "op://Eng/item/password"' } });
-    expect((await mlj(op, ["envs", "add", "dev", "--new-key"], { env })).stderr).toContain('environment "dev" already exists');
-    expect(fake.calls()).toEqual([]);
   });
 });

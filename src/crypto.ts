@@ -27,10 +27,10 @@ export function keyId(key: Buffer): string {
   return createHmac("sha256", key).update("miljo/v1/key-id").digest("hex").slice(0, 8);
 }
 
-/** Associated data binding a wrapped data key to its project and environment. */
-export const wrapAad = (ctx: Context) => JSON.stringify(["miljo/v1/key", ctx.project, ctx.environment]);
+/** Associated data binding a wrapped data key to its project and file name. */
+export const wrapAad = (ctx: Context) => JSON.stringify(["miljo/v1/key", ctx.project, ctx.name]);
 
-/** `encrypted:<keyId>:<base64>`, bound to its project, environment and name so it can't be moved between them. */
+/** `encrypted:<keyId>:<base64>`, bound to its project, file name and variable so it can't be moved between them. */
 export function encryptValue(ctx: Context, key: Buffer, name: string, value: string): string {
   return `encrypted:${keyId(key)}:${seal(key, value, valueAad(ctx, name)).toString("base64")}`;
 }
@@ -40,4 +40,4 @@ export function decryptValue(ctx: Context, key: Buffer, name: string, value: str
   return open(key, Buffer.from(value.split(":")[2]!, "base64"), valueAad(ctx, name)).toString("utf8");
 }
 
-const valueAad = (ctx: Context, name: string) => JSON.stringify(["miljo/v1/value", ctx.project, ctx.environment, name]);
+const valueAad = (ctx: Context, variable: string) => JSON.stringify(["miljo/v1/value", ctx.project, ctx.name, variable]);
