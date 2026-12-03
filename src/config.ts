@@ -45,7 +45,7 @@ export type CommandKms = {
 };
 export type KmsConfig = AwsKms | GcpKms | AzureKms | CommandKms;
 
-export interface EnvironmentConfig {
+interface EnvironmentConfig {
   /** Key for this environment. Defaults to the top-level `kms`. */
   kms?: KmsConfig;
   /** Env file, relative to miljo.json. Defaults to `.env.<name>`. */
@@ -62,7 +62,7 @@ export interface ConfigFile {
   /** Environment used when no -e/-f/MILJO_ENV is given. Defaults to "dev". */
   defaultEnvironment?: string;
   environments?: Record<string, EnvironmentConfig>;
-  /** Relay used by `mlj pair` to hand data keys to other machines. Defaults to miljo's public relay. */
+  /** Relay used by `mlj pair` to hand data keys to other machines. */
   relay?: string;
 }
 
@@ -83,7 +83,7 @@ export interface Context {
   file: string;
   /** Absolute path of the personal overrides file, if configured. */
   localOverrides?: string;
-  /** "relay" from miljo.json, for pairing. */
+  /** Relay for pairing: $MILJO_RELAY, then "relay" from miljo.json. */
   relay?: string;
 }
 
@@ -108,7 +108,6 @@ export function loadConfig(path?: string): Config {
     throw new MiljoError(`${CONFIG_FILE}: "project" must be a name like "acme-web"`);
   }
   if (raw.kms) validateKms(raw.kms, "kms");
-  if (raw.relay !== undefined && typeof raw.relay !== "string") throw new MiljoError(`${CONFIG_FILE}: "relay" must be a URL`);
   const defaultEnvironment = raw.defaultEnvironment ?? "dev";
   const environments = [...new Set([defaultEnvironment, ...Object.keys(raw.environments ?? {})])];
   for (const name of environments) {
@@ -138,7 +137,7 @@ export function resolveContext(config: Config, environment: string): Context {
     kms,
     file: resolve(root, env.file ?? `.env.${environment}`),
     localOverrides: env.localOverrides && resolve(root, env.localOverrides),
-    relay: config.raw.relay,
+    relay: process.env.MILJO_RELAY || config.raw.relay,
   };
 }
 

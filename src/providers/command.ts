@@ -1,13 +1,10 @@
-import { randomBytes } from "node:crypto";
-import type { CommandKms } from "../config";
-import { deriveKey, open, seal, wrapAad } from "../crypto";
+import { hkdfSync, randomBytes, scryptSync } from "node:crypto";
+import type { CommandKms, Context } from "../config";
+import { open, seal, wrapAad } from "../crypto";
 import { MiljoError } from "../errors";
 import { capture } from "../shell";
 import { warn } from "../ui";
-import type { Provider, WrapContext } from ".";
-
-/** Marks a data key sealed with a scrypt-stretched secret. */
-const PREFIX = "k2.";
+import type { Provider } from ".";
 
 /**
  * Bring-your-own key management via shell commands. Two modes:
@@ -21,13 +18,12 @@ const PREFIX = "k2.";
  * Commands get MILJO_PROJECT and MILJO_ENVIRONMENT in their environment.
  */
 export function commandProvider(cfg: CommandKms): Provider {
-  const env = (ctx: WrapContext) => ({ MILJO_PROJECT: ctx.project, MILJO_ENVIRONMENT: ctx.environment });
+  const env = (ctx: Context) => ({ MILJO_PROJECT: ctx.project, MILJO_ENVIRONMENT: ctx.environment });
 
   if (!cfg.keyCommand) {
     return {
       async wrap(dataKey, ctx) {
-        const input = `${dataKey.toString("base64")}\n`;
-        return { wrapped: await capture(cfg.wrapCommand!, { what: "kms wrapCommand", input, env: env(ctx), required: true }) };
+        return { wrapped: await capture(cfg.wrapCommand!, { what: "kms wrapCommand", input: `${dataKey.toString("base64")}\n`, env: env(ctx), required: true }) };
       },
       async unwrap({ wrapped }, ctx) {
         return Buffer.from(await capture(cfg.unwrapCommand!, { what: "kms unwrapCommand", input: `${wrapped}\n`, env: env(ctx) }), "base64");
@@ -35,9 +31,17 @@ export function commandProvider(cfg: CommandKms): Provider {
     };
   }
 
-  const keyCommand = cfg.keyCommand;
-  const secret = (ctx: WrapContext) => capture(keyCommand, { what: "kms keyCommand", env: env(ctx), required: true });
-  const info = (ctx: WrapContext) => `miljo/v1/kek/${ctx.project}/${ctx.environment}`;
+  const secret = (ctx: Context) => capture(cfg.keyCommand!, { what: "kms keyCommand", env: env(ctx), required: true });
+  /**
+   * The key-encryption key, from a secret that may be human-chosen. The salt
+   * and sealed data key sit in git, so scrypt (32 MiB, roughly 100-250 ms)
+   * makes offline guessing expensive.
+   */
+  const kek = (secret: string, salt: Buffer, ctx: Context) => {
+    const stretched = scryptSync(secret, salt, 32, { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+    return Buffer.from(hkdfSync("sha256", stretched, salt, `miljo/v1/kek/${ctx.project}/${ctx.environment}`, 32));
+  };
+
   return {
     async wrap(dataKey, ctx) {
       const value = await secret(ctx);
@@ -48,14 +52,13 @@ export function commandProvider(cfg: CommandKms): Provider {
         );
       }
       const salt = randomBytes(16);
-      const blob = seal(deriveKey(value, salt, info(ctx)), dataKey, wrapAad(ctx));
-      return { wrapped: PREFIX + Buffer.concat([salt, blob]).toString("base64") };
+      return { wrapped: Buffer.concat([salt, seal(kek(value, salt, ctx), dataKey, wrapAad(ctx))]).toString("base64") };
     },
     async unwrap({ wrapped }, ctx) {
-      const value = await secret(ctx);
-      const raw = Buffer.from(wrapped.slice(PREFIX.length), "base64");
+      const raw = Buffer.from(wrapped, "base64");
+      const key = kek(await secret(ctx), raw.subarray(0, 16), ctx);
       try {
-        return open(deriveKey(value, raw.subarray(0, 16), info(ctx)), raw.subarray(16), wrapAad(ctx));
+        return open(key, raw.subarray(16), wrapAad(ctx));
       } catch {
         throw new MiljoError(
           "kms keyCommand: the secret it printed does not unlock this environment",

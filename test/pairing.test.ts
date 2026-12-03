@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { cpSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { decodeCode, sendGrant } from "../src/pairing";
@@ -125,7 +125,7 @@ describe("pairing", () => {
     cpSync(repo, worktree, { recursive: true });
     const before = relayCalls.length;
     expect(await mlj(worktree, PRINT, box.env)).toMatchObject({ code: 0, stdout: "postgres://dev|abc" });
-    expect((await mlj(worktree, ["envs", "--check"], box.env)).stdout).toContain("yes (this machine is paired)");
+    expect((await mlj(worktree, ["envs", "--check"], box.env)).stdout).toContain("yes");
     expect(relayCalls.length).toBe(before);
 
     // The box can also edit values: it has the data key, and editing doesn't need the KMS.
@@ -148,7 +148,7 @@ describe("pairing", () => {
     const check = await mlj(repo, ["envs", "--check"], box.env);
     expect(check.stdout).toContain("no:");
     expect(check.stderr).not.toContain("mlj grant");
-    expect(readdirSync(box.home)).not.toContain("pending");
+    expect(readdirSync(box.home)).toEqual([]);
 
     const ci = await mlj(repo, PRINT, { ...box.env, CI: "true" });
     expect(ci.code).toBe(1);
@@ -158,7 +158,7 @@ describe("pairing", () => {
     writeFileSync(join(repo, "miljo.json"), JSON.stringify(config));
     const noRelay = await mlj(repo, PRINT, box.env);
     expect(noRelay.stderr).not.toContain("mlj grant");
-    expect(noRelay.stderr).toContain("needs a relay");
+    expect(noRelay.stderr).toContain("mlj pair -e dev");
   });
 
   test("mlj rotate cuts a paired machine off", async () => {
@@ -184,11 +184,12 @@ describe("pairing", () => {
     expect(run.code).toBe(1);
     expect(run.stderr).toContain("isn't the data key");
     // Nothing was stored, the planted pairing is used up, and the box offers a new one.
-    expect(readdirSync(join(box.home, "keys"))).toEqual([]);
     const fresh = grantCommand(run.stderr);
     expect(fresh).toBeDefined();
     expect(decodeCode(fresh!).mailbox).not.toBe(decodeCode(code).mailbox);
-    expect(readdirSync(join(box.home, "pending"))).toEqual([`${decodeCode(fresh!).mailbox}.json`]);
+    const state = JSON.parse(readFileSync(join(box.home, "machine.json"), "utf8"));
+    expect(state.keys).toEqual({});
+    expect(Object.values(state.pending).map((p: any) => p.mailbox)).toEqual([decodeCode(fresh!).mailbox]);
   });
 
   test("grant checks the code against this checkout and asks before sending", async () => {

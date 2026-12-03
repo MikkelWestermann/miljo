@@ -1,15 +1,11 @@
-import type { CommandKms, KmsConfig } from "../config";
+import type { CommandKms, Context, KmsConfig } from "../config";
+import { MiljoError } from "../errors";
 import { awsProvider } from "./aws";
 import { azureProvider } from "./azure";
 import { commandProvider } from "./command";
 import { gcpProvider } from "./gcp";
 
-export interface WrapContext {
-  project: string;
-  environment: string;
-}
-
-export interface WrappedKey {
+interface WrappedKey {
   /** Opaque, provider-specific string stored in the env file. */
   wrapped: string;
   /** Exact key version used to wrap, when the provider needs it to unwrap (Azure). */
@@ -18,14 +14,11 @@ export interface WrappedKey {
 
 /** A KMS only has to do one thing for miljo: wrap and unwrap a 32-byte data key. */
 export interface Provider {
-  wrap(dataKey: Buffer, ctx: WrapContext): Promise<WrappedKey>;
-  unwrap(key: WrappedKey, ctx: WrapContext): Promise<Buffer>;
+  wrap(dataKey: Buffer, ctx: Context): Promise<WrappedKey>;
+  unwrap(key: WrappedKey, ctx: Context): Promise<Buffer>;
 }
 
-/**
- * Which key an env file is sealed with, recorded in its header. Deliberately
- * excludes commands and endpoints: those only ever come from miljo.json.
- */
+/** Which key an env file is sealed with, recorded in its header. Never commands or endpoints: those only come from miljo.json. */
 export interface KmsIdentity {
   provider: KmsConfig["provider"];
   key?: string;
@@ -57,4 +50,30 @@ export function createProvider(kms: KmsConfig, untrusted = false): Provider {
     case "command":
       return commandProvider(kms);
   }
+}
+
+/** A KMS API call. Fails with the provider's own error message. */
+export async function requestJson(url: URL, init: RequestInit, what: string, hint?: string): Promise<any> {
+  // Plain http only for local emulators and tests: credentials never go over http otherwise.
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) {
+    throw new MiljoError(`${what}: refusing to send credentials to ${url.origin} (https required)`);
+  }
+  let res: Response;
+  try {
+    res = await fetch(url, init);
+  } catch (err) {
+    throw new MiljoError(`${what}: request to ${url.host} failed: ${(err as Error).message}`, hint);
+  }
+  const text = await res.text();
+  let json: any;
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  if (!res.ok) {
+    const type: string | undefined = json?.__type?.split("#").pop() ?? json?.error?.code ?? json?.error?.status;
+    const message: string = json?.error?.message ?? json?.message ?? json?.Message ?? text.slice(0, 300);
+    throw new MiljoError(`${what}: ${res.status}${type ? ` ${type}` : ""}: ${message}`, hint);
+  }
+  if (json === undefined) throw new MiljoError(`${what}: unexpected non-JSON response from ${url.host}`);
+  return json;
 }

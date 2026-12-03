@@ -1,10 +1,13 @@
-import { createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
-import { hostname } from "node:os";
-import { ENVIRONMENT_RE, PROJECT_RE } from "./config";
-import { open, seal } from "./crypto";
+import { createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, type KeyObject } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, hostname } from "node:os";
+import { dirname, join } from "node:path";
+import { isatty } from "node:tty";
+import type { Context } from "./config";
+import { decryptValue, open, seal } from "./crypto";
+import { isEncrypted, type EnvFile } from "./envfile";
 import { MiljoError } from "./errors";
-import { dropPending, savePending, storeKey, type Pending } from "./machine";
-import { dim } from "./ui";
+import { dim, display, style, warn } from "./ui";
 
 /*
  * Pairing hands an environment's data key to another machine (a VPS, an agent
@@ -22,18 +25,17 @@ import { dim } from "./ui";
  * the mailbox: the id is a hash of a token only the box knows. Anyone who sees
  * the code could drop a fake key in the mailbox, which is why the box only
  * accepts a key that decrypts the values already in its env file.
+ *
+ * The box keeps received keys per OS user (not per checkout), so every clone
+ * and worktree of the project can use them, in a file only that user can read.
  */
 
-export const PAIRING_TTL_MS = 10 * 60_000;
-/** Public relay used when neither --relay, $MILJO_RELAY nor "relay" in miljo.json is set. Unset until one is deployed. */
-export const DEFAULT_RELAY: string | undefined = undefined;
-const CODE_PREFIX = "mlj1_";
-
 /** What `mlj pair` prints and `mlj grant` reads. Nothing in it is secret. */
-export interface PairingCode {
+interface PairingCode {
   relay: string;
+  /** Relay mailbox id: base64url(sha256(readToken)). */
   mailbox: string;
-  /** Box's X25519 public key (base64url). */
+  /** The box's X25519 public key (base64url). */
   publicKey: string;
   machine: string;
   project: string;
@@ -43,169 +45,194 @@ export interface PairingCode {
   expiresAt: string;
 }
 
-const b64url = (buf: Buffer) => buf.toString("base64url");
-
-export function encodeCode(code: PairingCode): string {
-  const short = { r: code.relay, m: code.mailbox, k: code.publicKey, n: code.machine, p: code.project, e: code.environment, i: code.keyId, x: code.expiresAt };
-  return CODE_PREFIX + b64url(Buffer.from(JSON.stringify(short)));
+/** A pairing this machine started, waiting for `mlj grant`. */
+interface Pending extends PairingCode {
+  /** Only this machine knows it, so only it can collect the grant. */
+  readToken: string;
+  /** X25519 private key (JWK "d"). */
+  privateKey: string;
 }
 
-export function decodeCode(text: string): PairingCode {
-  const bad = () => new MiljoError("that isn't a valid pairing code", "copy the whole mlj1_… code that `mlj pair` printed");
-  const trimmed = text.trim();
-  if (!trimmed.startsWith(CODE_PREFIX)) throw bad();
-  let s: Record<string, unknown>;
+/** Everything this machine keeps, by "project/environment". */
+interface MachineState {
+  keys: Record<string, { keyId: string; key: string }>;
+  pending: Record<string, Pending>;
+}
+
+const STATE_FILE = join(process.env.MILJO_HOME || join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "miljo"), "machine.json");
+const CODE_PREFIX = "mlj1_";
+
+const loadState = (): MachineState => (existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, "utf8")) : { keys: {}, pending: {} });
+
+function saveState(state: MachineState) {
+  mkdirSync(dirname(STATE_FILE), { recursive: true, mode: 0o700 });
+  writeFileSync(STATE_FILE, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+}
+
+const envName = (ctx: Context) => `${ctx.project}/${ctx.environment}`;
+const expired = (code: PairingCode) => !(Date.parse(code.expiresAt) > Date.now());
+
+/** Box: the data key this machine was given for the file, stored earlier or arriving now for a pairing it started. */
+export async function pairedKey(ctx: Context, file: EnvFile): Promise<Buffer | undefined> {
+  const { keys, pending } = loadState();
+  const stored = keys[envName(ctx)];
+  if (stored?.keyId === file.meta!.keyId) return Buffer.from(stored.key, "base64");
+  const p = pending[envName(ctx)];
+  if (!p || p.keyId !== file.meta!.keyId || expired(p)) return undefined;
   try {
-    s = JSON.parse(Buffer.from(trimmed.slice(CODE_PREFIX.length), "base64url").toString("utf8"));
-  } catch {
-    throw bad();
+    const key = await collectGrant(ctx, file, p);
+    if (key) process.stderr.write(`${display(ctx.file)}: this machine is now paired for ${envName(ctx)}\n`);
+    return key;
+  } catch (err) {
+    warn((err as Error).message);
+    return undefined;
   }
-  const fields = ["r", "m", "k", "n", "p", "e", "i", "x"] as const;
-  if (!s || fields.some((f) => typeof s[f] !== "string")) throw bad();
-  const code: PairingCode = {
-    relay: s.r as string,
-    mailbox: s.m as string,
-    publicKey: s.k as string,
-    machine: machineName(s.n as string),
-    project: s.p as string,
-    environment: s.e as string,
-    keyId: s.i as string,
-    expiresAt: s.x as string,
-  };
-  if (
-    !/^[\w-]{43}$/.test(code.mailbox) ||
-    !/^[\w-]{43}$/.test(code.publicKey) ||
-    !/^[0-9a-f]{8}$/.test(code.keyId) ||
-    !PROJECT_RE.test(code.project) ||
-    !ENVIRONMENT_RE.test(code.environment) ||
-    Number.isNaN(Date.parse(code.expiresAt))
-  ) {
-    throw bad();
-  }
-  relayBase(code.relay);
-  return code;
 }
 
-/** Validated relay base URL (https, or http on localhost for tests and local relays). */
-export function relayBase(url: string): string {
+/** Box, after the KMS refused: show the `mlj grant` command (reusing a pairing that's still waiting) and, in a terminal, wait for it. */
+export async function pairThisMachine(ctx: Context, file: EnvFile, relay: string, cause: MiljoError): Promise<Buffer> {
+  const waiting = loadState().pending[envName(ctx)];
+  const p = waiting && waiting.keyId === file.meta!.keyId && !expired(waiting) ? waiting : startPairing(ctx, file.meta!.keyId, relay);
+  process.stderr.write(`${style("33", "miljo:")} this machine can't decrypt ${envName(ctx)} yet\n  ${dim(cause.message.split("\n")[0]!)}\n`);
+  printGrantInstructions(p);
+  if (!isatty(0) || !isatty(2)) {
+    throw new MiljoError(`waiting for access to ${envName(ctx)}`, "run the `mlj grant` command above on a machine with access, then run this again");
+  }
+  const key = await waitForGrant(ctx, file, p);
+  process.stderr.write(`${style("32", "✔")} paired: this machine can now decrypt ${envName(ctx)}\n`);
+  return key;
+}
+
+/** Box: a new pairing for the environment, replacing any earlier one. */
+export function startPairing(ctx: Context, keyId: string, relay: string, machine = hostname()): Pending {
+  const { privateKey, publicKey } = generateKeyPairSync("x25519");
+  const readToken = randomBytes(32).toString("base64url");
+  const p: Pending = {
+    relay: checkRelay(relay),
+    mailbox: createHash("sha256").update(readToken).digest("base64url"),
+    publicKey: publicKey.export({ format: "jwk" }).x!,
+    machine,
+    project: ctx.project,
+    environment: ctx.environment,
+    keyId,
+    expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+    readToken,
+    privateKey: privateKey.export({ format: "jwk" }).d!,
+  };
+  const state = loadState();
+  state.pending[envName(ctx)] = p;
+  saveState(state);
+  return p;
+}
+
+export function pairingCode({ readToken, privateKey, ...code }: Pending): string {
+  return CODE_PREFIX + Buffer.from(JSON.stringify(code)).toString("base64url");
+}
+
+/** Tell the user how to grant this machine access (on stderr, so a command's stdout stays clean). */
+export function printGrantInstructions(p: Pending): void {
+  const minutes = Math.max(1, Math.round((Date.parse(p.expiresAt) - Date.now()) / 60_000));
+  process.stderr.write(
+    `\nTo give "${p.machine}" access to ${p.project}/${p.environment}, run this on a machine that can decrypt it,\n` +
+      `in a checkout of ${p.project} ${dim(`(valid for ${minutes} more minute${minutes === 1 ? "" : "s"})`)}:\n\n` +
+      `  mlj grant ${pairingCode(p)}\n\n`,
+  );
+}
+
+/** Box: poll the relay until the grant arrives or the pairing expires. */
+export async function waitForGrant(ctx: Context, file: EnvFile, p: Pending): Promise<Buffer> {
+  process.stderr.write(dim("waiting for it… (Ctrl+C is fine: running mlj here again picks it up later)\n"));
+  while (!expired(p)) {
+    const key = await collectGrant(ctx, file, p);
+    if (key) return key;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  throw new MiljoError("the pairing code expired before it was granted", "run the command again for a new code");
+}
+
+/** Box: collect a grant if one has arrived, check it against the env file and store it. Undefined while the mailbox is empty. */
+async function collectGrant(ctx: Context, file: EnvFile, p: Pending): Promise<Buffer | undefined> {
+  const res = await relayFetch(`${p.relay}/v1/m/${p.mailbox}`, { headers: { authorization: `Bearer ${p.readToken}` } });
+  if (res.status === 204 || res.status === 404) return undefined;
+  if (!res.ok) throw new MiljoError(`relay ${new URL(p.relay).host}: ${res.status} ${(await res.text()).slice(0, 200)}`);
+  // The mailbox is read-once, so whatever happens next this pairing is used up.
+  const state = loadState();
+  delete state.pending[envName(ctx)];
+  saveState(state);
+
+  let key: Buffer;
+  try {
+    const { e, c } = (await res.json()) as { e: string; c: string };
+    const privateKey = createPrivateKey({ key: { kty: "OKP", crv: "X25519", d: p.privateKey, x: p.publicKey }, format: "jwk" });
+    key = open(grantKey(privateKey, e, e, p), Buffer.from(c, "base64"), grantAad(p));
+    // AES-GCM authenticates: only the real data key opens a value of the file.
+    const [name, value] = [...file.vars()].find(([, v]) => isEncrypted(v) && v.split(":")[1] === p.keyId)!;
+    decryptValue(ctx, key, name, value);
+  } catch {
+    throw new MiljoError(`the received key isn't the data key of ${display(ctx.file)}, so it was ignored`, "run `mlj pair` again");
+  }
+  state.keys[envName(ctx)] = { keyId: p.keyId, key: key.toString("base64") };
+  saveState(state);
+  return key;
+}
+
+/** Laptop: what the user pasted into `mlj grant`. */
+export function decodeCode(text: string): PairingCode {
+  const bad = new MiljoError("that isn't a valid pairing code", "copy the whole mlj1_… code that `mlj pair` printed");
+  if (!text.startsWith(CODE_PREFIX)) throw bad;
+  let code: PairingCode;
+  try {
+    code = JSON.parse(Buffer.from(text.slice(CODE_PREFIX.length), "base64url").toString());
+  } catch {
+    throw bad;
+  }
+  const fields = ["relay", "mailbox", "publicKey", "machine", "project", "environment", "keyId", "expiresAt"] as const;
+  if (fields.some((f) => typeof code?.[f] !== "string") || !/^[\w-]{43}$/.test(code.mailbox) || !/^[\w-]{43}$/.test(code.publicKey)) throw bad;
+  // Shown in a prompt: letters, digits, dots and dashes only, so a code can't spoof prompt text.
+  return { ...code, relay: checkRelay(code.relay), machine: code.machine.replace(/[^\w.-]/g, "-").slice(0, 40) };
+}
+
+/** Laptop: seal the data key to the box and drop it in its mailbox. */
+export async function sendGrant(code: PairingCode, dataKey: Buffer): Promise<void> {
+  if (expired(code)) throw new MiljoError("this pairing code has expired", `run \`mlj pair\` on ${code.machine} again`);
+  const ephemeral = generateKeyPairSync("x25519");
+  const e = ephemeral.publicKey.export({ format: "jwk" }).x!;
+  const body = JSON.stringify({ e, c: seal(grantKey(ephemeral.privateKey, code.publicKey, e, code), dataKey, grantAad(code)).toString("base64") });
+  const res = await relayFetch(`${code.relay}/v1/m/${code.mailbox}`, { method: "PUT", body, headers: { "content-type": "application/json" } });
+  if (res.status === 409) throw new MiljoError("this pairing code was already used", "run `mlj pair` on the other machine again for a new one");
+  if (!res.ok) throw new MiljoError(`relay ${new URL(code.relay).host} refused the grant: ${res.status} ${(await res.text()).slice(0, 200)}`);
+}
+
+/** Box: forget the environment's key and any pairing in progress. Returns whether there was a key. */
+export function forgetPairing(ctx: Context): boolean {
+  const state = loadState();
+  const had = envName(ctx) in state.keys;
+  delete state.keys[envName(ctx)];
+  delete state.pending[envName(ctx)];
+  saveState(state);
+  return had;
+}
+
+/** X25519 between one side's private key and the other's public key, salted with both public keys of the exchange. */
+function grantKey(privateKey: KeyObject, peerPublic: string, ephemeralPublic: string, code: PairingCode): Buffer {
+  const shared = diffieHellman({ privateKey, publicKey: createPublicKey({ key: { kty: "OKP", crv: "X25519", x: peerPublic }, format: "jwk" }) });
+  return Buffer.from(hkdfSync("sha256", shared, `${ephemeralPublic}.${code.publicKey}`, "miljo/v1/grant-key", 32));
+}
+
+const grantAad = (c: PairingCode) => JSON.stringify(["miljo/v1/grant", c.project, c.environment, c.keyId, c.mailbox]);
+
+/** Relay base URL: https, or http on localhost for tests and local relays. */
+function checkRelay(url: string): string {
   let parsed: URL;
   try {
     parsed = new URL(url);
   } catch {
     throw new MiljoError(`invalid relay URL "${url}"`);
   }
-  const local = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
-  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && local)) {
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname))) {
     throw new MiljoError(`relay ${parsed.origin} must use https`);
   }
   return parsed.href.replace(/\/+$/, "");
-}
-
-/** A machine name for prompts: letters, digits, dots and dashes only, so a code can't spoof prompt text. */
-export function machineName(name?: string): string {
-  const clean = (name || hostname() || "machine").replace(/[^\w.-]/g, "-").slice(0, 40);
-  return clean || "machine";
-}
-
-const grantAad = (c: { project: string; environment: string; keyId: string; mailbox: string }) =>
-  JSON.stringify(["miljo/v1/grant", c.project, c.environment, c.keyId, c.mailbox]);
-
-function grantKey(privateKey: Parameters<typeof createPrivateKey>[0], peerPublic: string, ephemeralPublic: string, boxPublic: string): Buffer {
-  const shared = diffieHellman({
-    privateKey: createPrivateKey(privateKey),
-    publicKey: createPublicKey({ key: { kty: "OKP", crv: "X25519", x: peerPublic }, format: "jwk" }),
-  });
-  return Buffer.from(hkdfSync("sha256", shared, Buffer.from(`${ephemeralPublic}.${boxPublic}`), "miljo/v1/grant-key", 32));
-}
-
-/** Box side: a new pairing for this project/environment. Saves the private half locally. */
-export function startPairing(opts: { project: string; environment: string; keyId: string; relay: string; machine?: string }): { code: string; pending: Pending } {
-  const { privateKey } = generateKeyPairSync("x25519");
-  const jwk = privateKey.export({ format: "jwk" }) as { d: string; x: string };
-  const readToken = b64url(randomBytes(32));
-  const pending: Pending = {
-    project: opts.project,
-    environment: opts.environment,
-    keyId: opts.keyId,
-    machine: machineName(opts.machine),
-    relay: relayBase(opts.relay),
-    mailbox: b64url(createHash("sha256").update(readToken).digest()),
-    readToken,
-    privateKey: { d: jwk.d, x: jwk.x },
-    expiresAt: new Date(Date.now() + PAIRING_TTL_MS).toISOString(),
-  };
-  savePending(pending);
-  return { code: pairingCode(pending), pending };
-}
-
-/** The code for a pairing this machine started (the public key is the private key's "x"). */
-export function pairingCode(p: Pending): string {
-  return encodeCode({
-    relay: p.relay,
-    mailbox: p.mailbox,
-    publicKey: p.privateKey.x,
-    machine: p.machine,
-    project: p.project,
-    environment: p.environment,
-    keyId: p.keyId,
-    expiresAt: p.expiresAt,
-  });
-}
-
-/** Tell the user how to grant this machine access (on stderr, so a command's stdout stays clean). */
-export function printGrantInstructions(p: Pending, out: (text: string) => void = (t) => process.stderr.write(t)): void {
-  const minutes = Math.max(1, Math.round((Date.parse(p.expiresAt) - Date.now()) / 60_000));
-  out(`\nTo give "${p.machine}" access to ${p.project}/${p.environment}, run this on a machine that can decrypt it,\n`);
-  out(`in a checkout of ${p.project} ${dim(`(valid for ${minutes} more minute${minutes === 1 ? "" : "s"})`)}:\n\n`);
-  out(`  mlj grant ${pairingCode(p)}\n\n`);
-}
-
-/** Poll the relay until the grant arrives (returns the stored key) or the pairing expires. */
-export async function waitForGrant(p: Pending, verify: (key: Buffer) => void): Promise<Buffer> {
-  process.stderr.write(dim("waiting for it… (Ctrl+C is fine: running mlj here again picks it up later)\n"));
-  const interval = Number(process.env.MILJO_PAIR_POLL_MS) || 2000;
-  while (Date.parse(p.expiresAt) > Date.now()) {
-    const key = await collectGrant(p, verify);
-    if (key) return key;
-    await new Promise((r) => setTimeout(r, interval));
-  }
-  dropPending(p);
-  throw new MiljoError("the pairing code expired before it was granted", "run the command again for a new code");
-}
-
-/** Laptop side: seal the data key to the box and drop it in its mailbox. */
-export async function sendGrant(code: PairingCode, dataKey: Buffer): Promise<void> {
-  const eph = generateKeyPairSync("x25519");
-  const ephPublic = eph.publicKey.export({ format: "jwk" }).x!;
-  const kek = grantKey({ key: eph.privateKey.export({ format: "jwk" }), format: "jwk" }, code.publicKey, ephPublic, code.publicKey);
-  const body = JSON.stringify({ v: 1, e: ephPublic, c: seal(kek, dataKey, grantAad(code)).toString("base64") });
-  const res = await relayFetch(`${code.relay}/v1/m/${code.mailbox}`, { method: "PUT", body, headers: { "content-type": "application/json" } });
-  if (res.status === 409) throw new MiljoError("this pairing code was already used", "run `mlj pair` on the other machine again for a new one");
-  if (!res.ok) throw new MiljoError(`relay ${new URL(code.relay).host} refused the grant: ${res.status} ${(await res.text()).slice(0, 200)}`);
-}
-
-/**
- * Box side: collect a grant if one has arrived. Returns the data key once it
- * has passed `verify` and been stored; undefined while the mailbox is empty.
- */
-export async function collectGrant(p: Pending, verify: (key: Buffer) => void): Promise<Buffer | undefined> {
-  const res = await relayFetch(`${p.relay}/v1/m/${p.mailbox}`, { method: "GET", headers: { authorization: `Bearer ${p.readToken}` } });
-  if (res.status === 204 || res.status === 404) return undefined;
-  if (!res.ok) throw new MiljoError(`relay ${new URL(p.relay).host}: ${res.status} ${(await res.text()).slice(0, 200)}`);
-  // The mailbox is read-once, so whatever happens next this pairing is used up.
-  dropPending(p);
-  let key: Buffer;
-  try {
-    const body = (await res.json()) as { e: string; c: string };
-    const kek = grantKey({ key: { kty: "OKP", crv: "X25519", ...p.privateKey }, format: "jwk" }, body.e, body.e, p.privateKey.x);
-    key = open(kek, Buffer.from(body.c, "base64"), grantAad(p));
-    verify(key);
-  } catch (err) {
-    if (err instanceof MiljoError) throw err;
-    throw new MiljoError("received a pairing grant that doesn't open the env file, so it was ignored", "run `mlj pair` again");
-  }
-  storeKey({ project: p.project, environment: p.environment, keyId: p.keyId, key: key.toString("base64"), machine: p.machine, pairedAt: new Date().toISOString() });
-  return key;
 }
 
 async function relayFetch(url: string, init: RequestInit): Promise<Response> {

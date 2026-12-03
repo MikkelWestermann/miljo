@@ -2,14 +2,14 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_FILE, ENVIRONMENT_RE, loadConfig, PROJECT_RE, resolveContext, type ConfigFile, type KmsConfig } from "./config";
 import { detect, scriptCandidates, type Detection } from "./detect";
-import { parseEntries } from "./dotenv";
-import { EnvFile, isEncrypted } from "./envfile";
+import { encryptValue } from "./crypto";
+import { EnvFile, isEncrypted, parseEntries, readEnvFile, writeEnvFile } from "./envfile";
 import { MiljoError } from "./errors";
 import { accessHint, createKey, deriveNewKey, describeNewKey, keyCommands, slug, type NewKey } from "./keys";
 import { describeKms } from "./providers";
 import { capture, formatArgv, gitIgnored } from "./shell";
 import { dim, style, type Asker, type Out } from "./ui";
-import { dataKey, encryptValue, readEnvFile, unlock, writeEnvFile } from "./vault";
+import { dataKey, unlock } from "./vault";
 
 const bold = (s: string) => style("1", s);
 const ok = (s: string) => `${style("32", "✔")} ${s}\n`;
@@ -181,7 +181,7 @@ async function apply(p: Plan, d: Detection, out: Out) {
     const key = await dataKey(ctx, file);
     for (const [name, value] of file.vars()) if (!isEncrypted(value)) file.set(name, encryptValue(ctx, key, name, value));
     for (const [name, value] of Object.entries(p.shared)) file.set(name, encryptValue(ctx, key, name, value));
-    await unlock(ctx, file.meta!, { pair: false });
+    await unlock(ctx, file, false);
   } catch (err) {
     if (!(err instanceof MiljoError)) throw err;
     throw new MiljoError(
@@ -260,20 +260,19 @@ const PERSONAL_VAULT = /^(private|personal|employee)$/i;
 
 async function askKey(d: Detection, ask: Asker, project: string, out: Out): Promise<KeyChoice> {
   /** Providers whose CLI can list or create keys. */
-  const guided = {
-    aws: { label: "AWS KMS", cli: "aws", ask: askAwsKey },
-    gcp: { label: "Google Cloud KMS", cli: "gcloud", ask: askGcpKey },
-    azure: { label: "Azure Key Vault", cli: "az", ask: askAzureKey },
-    "1password": { label: "1Password", cli: "op", ask: askOnePasswordKey },
-  } as const;
-  const entries = Object.entries(guided) as [keyof typeof guided, (typeof guided)[keyof typeof guided]][];
-  const provider = await ask.select<keyof typeof guided | "command">(
+  const guided = [
+    { value: "aws", label: "AWS KMS", cli: "aws", pick: askAwsKey },
+    { value: "gcp", label: "Google Cloud KMS", cli: "gcloud", pick: askGcpKey },
+    { value: "azure", label: "Azure Key Vault", cli: "az", pick: askAzureKey },
+    { value: "1password", label: "1Password", cli: "op", pick: askOnePasswordKey },
+  ] as const;
+  const provider = await ask.select(
     "Where should the encryption key live? Whoever can use it can decrypt the env.",
     [
-      ...entries.map(([value, g]) => ({ value, label: g.label, hint: d.clis[g.cli] ? `${g.cli} CLI found` : undefined })),
-      { value: "command", label: "Custom command", hint: "Vault, Doppler, Bitwarden, anything that prints a secret" },
+      ...guided.map((g) => ({ value: g.value, label: g.label, hint: d.clis[g.cli] ? `${g.cli} CLI found` : undefined })),
+      { value: "command" as const, label: "Custom command", hint: "Vault, Doppler, Bitwarden, anything that prints a secret" },
     ],
-    entries.find(([, g]) => d.clis[g.cli])?.[0] ?? "aws",
+    guided.find((g) => d.clis[g.cli])?.value ?? "aws",
   );
 
   if (provider === "command") {
@@ -285,8 +284,8 @@ async function askKey(d: Detection, ask: Asker, project: string, out: Out): Prom
   }
 
   // With the provider's CLI we can list existing keys or create one. Otherwise, or if that's declined, ask for the key.
-  const { cli } = guided[provider];
-  const picked = d.clis[cli] ? await guided[provider].ask(ask, project, out) : undefined;
+  const { cli, pick } = guided.find((g) => g.value === provider)!;
+  const picked = d.clis[cli] ? await pick(ask, project, out) : undefined;
   if (picked) return picked;
   const hint = d.clis[cli] ? undefined : `No key yet? Install the ${cli} CLI and rerun \`mlj init\` to create one.`;
 
